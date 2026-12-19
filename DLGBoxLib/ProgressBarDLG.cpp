@@ -15,6 +15,17 @@ static char THIS_FILE[] = __FILE__;
 using namespace jbxwl;
 
 
+/*
+ダイアログ上のプログレスバーを取得する．ダイアログのウィンドウが無い場合は NULL．
+GetDlgItem() が返すポインタは一時オブジェクトの場合があるので，使用の都度取得する．
+*/
+static CProgressCtrl*  _get_progbar(CDialog* dlg)
+{
+    if (dlg==NULL || dlg->GetSafeHwnd()==NULL) return NULL;
+    return (CProgressCtrl*)dlg->GetDlgItem(IDC_PROGBAR_M);
+}
+
+
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // CProgressBarDLG ダイアログ （再帰定義可能なビジュアルプログレスバー[カウンタ] for VC++）
@@ -69,6 +80,10 @@ CProgressBarDLG::~CProgressBarDLG()
 {
     if (child !=NULL) delete  child;        // 子供がいれば先に死んでもらう．
     if (parent!=NULL) parent->child = NULL; // 親がいれば縁を切る．
+
+    // グローバルカウンタが自身を指していれば，無効なポインタを残さないように親（無ければ NULL）に戻す．
+    if (jbxl::GLCounter==(CVCounter*)this) jbxl::GLCounter = (CVCounter*)parent;
+
     Stop();                                 // 停止．
 }
 
@@ -112,6 +127,7 @@ void  CProgressBarDLG::Clear()
     if (child!=NULL) delete child;
     child = NULL;
 
+    progBar = _get_progbar(this);
     if (progBar!=NULL) progBar->SetPos(0);
 }
 
@@ -123,7 +139,7 @@ BOOL  CProgressBarDLG::OnInitDialog()
         //RECT r;
         //r.left=10; r.top=10; r.right=300; r.bottom=30;
         //progBar->Create(WS_VISIBLE|WS_CHILD|WS_BORDER, r, this, IDD_PROGBAR);
-        if (progBar==NULL) progBar = (CProgressCtrl*)GetDlgItem(IDC_PROGBAR_M);
+        progBar = _get_progbar(this);       // 生成（再生成）のたびに取得し直す
 
     }
     return TRUE;
@@ -160,9 +176,22 @@ END_MESSAGE_MAP()
 //          →  新しくチャイルドカウンタを作ったり，SetMax()やResetRate()で
 //              目盛の比率を変えることが可能．
 //
+// 既に子カウンタがある（対となる DeleteChildCounter() が呼ばれていない）場合は，
+// DeleteChildCounter() と同様に子の区間を埋めたものとして子カウンタを処分してから作り直す．
+// その際，メッセージ処理（DisPatcher）による再入を避けるため，表示の更新は行わず位置だけを進める．
+// 処分した子カウンタをグローバルカウンタが指していた場合は，デストラクタが親（this）に戻す．
+//
 CVCounter* CProgressBarDLG::MakeChildCounter(int m)
 {
     if (m<=0) return NULL;
+
+    if (child!=NULL) {
+        CProgressBarDLG* old = child;
+        child = NULL;               // 先に切り離す
+        pos = fill;                 // PutFill() 相当（表示とディスパッチは行わない）
+        delete old;                 // old のデストラクタは parent->child (=NULL) を NULL にするだけ
+    }
+
     ResetRate(m, m);                // 該当区間の lrateを 1.0に戻す．
 
     child = new CProgressBarDLG(this, (LPCTSTR)title, enableDisPatcher);
@@ -217,13 +246,22 @@ void  CProgressBarDLG::Start(int m, char* tn)
     cancel = false;
 
     if (parent==NULL) {
-        this->Create(dialogID, pWnd);
+        if (GetSafeHwnd()==NULL) {                  // 二重生成しない
+            if (!this->Create(dialogID, pWnd)) {
+                DEBUG_ERROR("CProgressBarDLG::Start(): ERROR: failed to create dialog!!\n");
+                progBar = NULL;
+                start   = false;
+                SetMax(m);
+                return;
+            }
+        }
         this->ShowWindow(SW_SHOW);
 
         if (tn!=NULL) title = mbs2ts(tn);
         if (!title.IsEmpty()) SetWindowText(title);
         start = true;
 
+        progBar = _get_progbar(this);
         if (progBar!=NULL) {
             progBar->SetPos(0);
             progBar->SetRange((short)0, (short)PROGRESS_COUNTERMAX);
@@ -250,7 +288,8 @@ void  CProgressBarDLG::Stop()
     start  = false;
 
     if (parent==NULL) {
-        DestroyWindow();
+        progBar = NULL;                             // ウィンドウと共に無効になる．再生成時に取得し直す
+        if (GetSafeHwnd()!=NULL) DestroyWindow();
 //      deleteNull(progBar);
     }
 }
@@ -267,7 +306,7 @@ void  CProgressBarDLG::SetTitle(char* tn)
         parent->SetTitle(tn);
     }
     else {
-        if (start) SetWindowText(title);
+        if (start && GetSafeHwnd()!=NULL) SetWindowText(title);
     }
 }
 
@@ -287,7 +326,8 @@ void  CProgressBarDLG::PutFill()
         parent->SetPos(mem);
     }
     else {
-        progBar->SetPos(mem);
+        progBar = _get_progbar(this);
+        if (progBar!=NULL) progBar->SetPos(mem);
     }
 
     if (enableDisPatcher) DisPatcher();
@@ -321,7 +361,8 @@ void  CProgressBarDLG::StepIt(int n)
         parent->SetPos(mem);
     }
     else {
-        progBar->SetPos(mem);
+        progBar = _get_progbar(this);
+        if (progBar!=NULL) progBar->SetPos(mem);
     }
 
     if (enableDisPatcher) DisPatcher();
@@ -340,7 +381,8 @@ void  CProgressBarDLG::SetPos(int num)
         parent->SetPos(mem);
     }
     else {
-        progBar->SetPos(mem);
+        progBar = _get_progbar(this);
+        if (progBar!=NULL) progBar->SetPos(mem);
     }
 
     if (enableDisPatcher) DisPatcher();

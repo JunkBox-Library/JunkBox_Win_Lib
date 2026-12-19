@@ -83,7 +83,15 @@ void  CProgressTextDLG::Start(int m, char* tn)
     cancel = false;
     max = m;
 
-    Create(dialogID, pWnd);
+    if (GetSafeHwnd()==NULL) {                      // 二重生成しない
+        if (!Create(dialogID, pWnd)) {
+            DEBUG_ERROR("CProgressTextDLG::Start(): ERROR: failed to create dialog!!\n");
+            dCounter = NULL;
+            start    = false;
+            return;
+        }
+    }
+    dCounter = (CStatic*)GetDlgItem(IDC_PROGTEXT_MSG);   // 生成（再生成）のたびに取得し直す
     ShowWindow(SW_SHOW);
     if (tn!=NULL) title = mbs2ts(tn);
     if (!title.IsEmpty()) SetWindowText(title);
@@ -103,7 +111,8 @@ void  CProgressTextDLG::Stop()
     cancel = false;
     start  = false;
 
-    DestroyWindow();
+    dCounter = NULL;                                // ウィンドウと共に無効になる
+    if (GetSafeHwnd()!=NULL) DestroyWindow();
 }
 
 
@@ -133,7 +142,7 @@ void  CProgressTextDLG::SetPos(int num)
 void  CProgressTextDLG::SetTitle(char* tn)
 {
     if (tn!=NULL) title = mbs2ts(tn);
-    if (start) SetWindowText(title);
+    if (start && GetSafeHwnd()!=NULL) SetWindowText(title);
 }
 
 
@@ -169,6 +178,8 @@ BOOL CProgressTextDLG::OnCommand(WPARAM wParam, LPARAM lParam)
 //
 void  CProgressTextDLG::DispCounter(int n)
 {
+    if (dCounter==NULL || GetSafeHwnd()==NULL) return;
+
     if (n<0) dCounter->SetWindowText(_T("-----"));
     else {
         TCHAR buf[LNAME];

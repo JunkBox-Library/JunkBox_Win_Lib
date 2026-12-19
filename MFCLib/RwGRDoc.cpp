@@ -84,6 +84,26 @@ void CRwGRDoc::Serialize(CArchive& ar)
 /////////////////////////////////////////////////////////////////////////////
 // CRwGRDoc コマンド
 //
+// 読み込み用のグローバルカウンタを生成して開始する．削除は呼び出し側で行う．
+static CProgressBarDLG*  _start_read_counter(void)
+{
+    CProgressBarDLG* counter = new CProgressBarDLG(IDD_PROGBAR, NULL, TRUE); // ディスパッチャー有効
+    if (counter!=NULL) { 
+        SetGlobalCounter(counter);
+        CString mesg;
+        mesg.LoadString(IDS_STR_RDNG_FILE);
+        char* mbstr = ts2mbs(mesg);
+        counter->Start(0, mbstr);
+        if (mbstr!=NULL) ::free(mbstr);
+    }
+    return counter;
+}
+
+
+//
+// グローバルカウンタは読み込み設定のダイアログの後で生成し，関数末尾の 1か所で必ず削除する
+// （以前はダイアログのキャンセル時にカウンタが削除されずに残っていた）．
+//
 BOOL  CRwGRDoc::ReadDataFile(LPCTSTR fname)
 {
     CString message = _T("");
@@ -91,12 +111,7 @@ BOOL  CRwGRDoc::ReadDataFile(LPCTSTR fname)
     CString err_fname = _T("");                 // エラーを起こしたファイル名
     CmnHead hd;
 
-    // グローバルカウンタの設定
     CProgressBarDLG* counter = NULL;
-    counter = new CProgressBarDLG(IDD_PROGBAR, NULL, TRUE); // ディスパッチャー有効
-    if (counter!=NULL) { 
-        SetGlobalCounter(counter);
-    }
 
     init_CmnHead(&hd);
 
@@ -116,13 +131,8 @@ BOOL  CRwGRDoc::ReadDataFile(LPCTSTR fname)
         CString mfname = rsdlg->fName;
         delete (rsdlg);
             
-        if (counter!=NULL) {
-            CString mesg;
-            mesg.LoadString(IDS_STR_RDNG_FILE);
-            char* mbstr = ts2mbs(mesg);
-            counter->Start(0, mbstr);
-            ::free(mbstr);
-        }
+        // グローバルカウンタの設定
+        counter = _start_read_counter();
 
         Title = mfname;
         char* fname_str = ts2mbs(mfname);
@@ -155,11 +165,8 @@ BOOL  CRwGRDoc::ReadDataFile(LPCTSTR fname)
 
     //  通常の読み込み．    
     else {
-        CString mesg;
-        mesg.LoadString(IDS_STR_RDNG_FILE);
-        char* mbstr = ts2mbs(mesg);
-        if (counter!=NULL) counter->Start(0, mbstr);
-        ::free(mbstr);
+        // グローバルカウンタの設定
+        counter = _start_read_counter();
         Title = fnm;
         hd = SetHeaderDLG.getCmnHead();
 

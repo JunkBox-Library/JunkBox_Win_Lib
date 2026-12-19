@@ -337,8 +337,17 @@ BOOL   CDxSRenderView::PrepareVB()
         return FALSE;
     }
 
-    lpD3DDevice->CreateVertexBuffer(sizeof(SVERTEXV)*datano, 0, FVF_SVERTEXV, D3DPOOL_MANAGED, &vb, NULL);
-    if (vb==NULL) {
+    // 以前の頂点バッファは解放してから作り直す
+    DXRELEASE(vb);
+
+    // 頂点バッファのサイズ（UINT の範囲）を確認する
+    unsigned __int64 vbsize = (unsigned __int64)sizeof(SVERTEXV)*(unsigned __int64)datano;
+    HRESULT hr = E_FAIL;
+    if (lpD3DDevice!=NULL && vbsize<=(unsigned __int64)UINT_MAX) {
+        hr = lpD3DDevice->CreateVertexBuffer((UINT)vbsize, 0, FVF_SVERTEXV, D3DPOOL_MANAGED, &vb, NULL);
+    }
+    if (FAILED(hr) || vb==NULL) {
+        vb = NULL;
         if (pCounter!=NULL) {
             pCounter->Stop();
             deleteNull(pCounter);
@@ -350,8 +359,20 @@ BOOL   CDxSRenderView::PrepareVB()
         return FALSE;
     }
 
-    SVERTEXV *v;
-    vb->Lock(0, 0, (void **)&v, 0);
+    SVERTEXV *v = NULL;
+    hr = vb->Lock(0, 0, (void **)&v, 0);
+    if (FAILED(hr) || v==NULL) {
+        DXRELEASE(vb);
+        if (pCounter!=NULL) {
+            pCounter->Stop();
+            deleteNull(pCounter);
+        }
+        CString mesg, noti;
+        mesg.LoadString(IDS_STR_FAIL_GET_VERTEX_BUF);
+        noti.LoadString(IDS_STR_ERROR);
+        MessageBox(_T("CDxSRenderView::PrepareVB():\n\n") + mesg, noti);
+        return FALSE;
+    }
 
     rzxy = msGraph.RZxy;
     if (rzxy==0.0) rzxy = 1.0;
@@ -386,8 +407,8 @@ BOOL   CDxSRenderView::PrepareVB()
                         }
                     }
 
-                    // サーフェイス
-                    if (chk) { 
+                    // サーフェイス（確保した頂点数を超えて書き込まない）
+                    if (chk && cnt<datano) { 
                         //
                         v[cnt].ps =  3.5f;
                         v[cnt].x  =  i*(float)sizeFac;
@@ -444,7 +465,7 @@ BOOL   CDxSRenderView::PrepareVB()
 
                 CString mesg, noti;
                 mesg.LoadString(IDS_STR_CANCEL_VERTEX_BUF_SET2);
-                mesg.LoadString(IDS_STR_CANCEL);
+                noti.LoadString(IDS_STR_CANCEL);
                 MessageBox(_T("CDxSRenderView::PrepareVB():\n\n") + mesg, noti);
 
                 pFrame->cancelOperation  = TRUE;

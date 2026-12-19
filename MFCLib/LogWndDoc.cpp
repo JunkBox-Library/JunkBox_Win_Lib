@@ -148,13 +148,11 @@ CLogWndView*  CLogWndDoc::GetView(void)
 void  CLogWndDoc::clear(void)
 {
     save_fname = _T("");
+    if (ringBuffer==NULL) return;
 
+    // CCriticalSection の Lock() は取得できるまで待つ．取得に失敗した場合は処理しない
     CSingleLock lock(&criticalKey);
-    lock.Lock();
-    while (!lock.IsLocked()) {
-        Sleep(100);
-        lock.Lock();
-    }
+    if (!lock.Lock()) return;
     
     ringBuffer->clear();
     lock.Unlock();
@@ -166,16 +164,22 @@ void  CLogWndDoc::clear(void)
 
 ///////////////////////////////////////////////////////////////////////////////
 
+/**
+int   CLogWndDoc::writeLogFile(void)
+
+ログを save_fname に保存する．各行は有効長 vldsz に基づいて書き込む（バイナリデータを含んでもよい）．
+
+@retval 0以上  書き込んだバイト数．
+@retval -1     ファイル名が指定されていない，またはログバッファが無い．
+@retval -2     ファイルを開けない，またはロックの取得に失敗した．
+@retval -3     書き込み，メモリの確保，またはクローズに失敗した．
+*/
 int   CLogWndDoc::writeLogFile(void)
 {
-    if (save_fname==_T("")) return -1;
+    if (save_fname==_T("") || ringBuffer==NULL) return -1;
 
     CSingleLock lock(&criticalKey);
-    lock.Lock();
-    while (!lock.IsLocked()) {
-        Sleep(100);
-        lock.Lock();
-    }
+    if (!lock.Lock()) return -2;
     
     int size = 0;
     FILE* fp = tfopen(save_fname, _T("wb"));
@@ -184,18 +188,30 @@ int   CLogWndDoc::writeLogFile(void)
         return -2;
     }
 
+    BOOL err = FALSE;
     for (int pos=0; pos<ringBuffer->getMaxLineY(); pos++) {
+        if (ringBuffer->pBuf[pos].buf==NULL || ringBuffer->pBuf[pos].vldsz<=0) continue;
+
         Buffer buf = dup_Buffer(ringBuffer->pBuf[pos]);
-        if (ringBuffer->getKindData(pos)!=LOG_RB_BINARY_DATA) {
-            if (buf.buf[buf.vldsz-1]!='\n') cat_s2Buffer("\n", &buf);
+        if (buf.buf==NULL) {
+            err = TRUE;
+            break;
         }
-        fwrite((const char*)buf.buf, strlen((const char*)buf.buf), 1, fp);  // buf may be binary
-        size += (int)strlen((const char*)buf.buf);
+        if (ringBuffer->getKindData(pos)!=LOG_RB_BINARY_DATA) {
+            if (buf.vldsz>0 && buf.buf[buf.vldsz-1]!='\n') cat_s2Buffer("\n", &buf);
+        }
+        if (buf.vldsz>0) {
+            size_t wsz = fwrite((const char*)buf.buf, 1, (size_t)buf.vldsz, fp);
+            if (wsz!=(size_t)buf.vldsz) err = TRUE;
+            size += (int)wsz;
+        }
         free_Buffer(&buf);
+        if (err) break;
     }
-    fclose(fp);
+    if (fclose(fp)!=0) err = TRUE;
     lock.Unlock();
 
+    if (err) return -3;
     return size;
 }
 
@@ -203,17 +219,16 @@ int   CLogWndDoc::writeLogFile(void)
 CString  CLogWndDoc::easyGetSaveFileName(LPCTSTR title, HWND hWnd) 
 {   
     OPENFILENAME  ofn;
-    TCHAR fn[LNAME];
+    TCHAR fn[MAX_PATH];
     CString str = _T(""); 
 
-    memset(fn, 0, LNAME);
+    memset(fn, 0, sizeof(fn));
     memset(&ofn, 0, sizeof(OPENFILENAME));
 
     ofn.lStructSize = sizeof(OPENFILENAME);
     ofn.hwndOwner = hWnd;
     ofn.Flags = 0;
     ofn.lpstrFile = fn;
-    //ofn.nMaxFile  = LNAME;
     ofn.nMaxFile = sizeof(fn) / sizeof(fn[0]);
     ofn.lpstrTitle = title;
 
@@ -233,15 +248,9 @@ void  CLogWndDoc::lprintBuffer(Buffer buf, int input)
 {
     if (ringBuffer==NULL || pView==NULL || buf.buf==NULL) return;
 
-    int no = 0, trymax = 100;
-
+    // CCriticalSection の Lock() は取得できるまで待つ．取得に失敗した場合はロック無しで続行しない
     CSingleLock lock(&criticalKey);
-    lock.Lock();
-    while (!lock.IsLocked() && no<trymax) {
-        Sleep(100);
-        lock.Lock();
-        no++;
-    }
+    if (!lock.Lock()) return;
 
     ringBuffer->putRingBuffer(buf, input);
     
@@ -262,7 +271,7 @@ void  CLogWndDoc::lprintString(char* msg, int input)
     if (ringBuffer==NULL || pView==NULL || msg==NULL) return;
 
     Buffer buf = make_Buffer_bystr(msg);
-    printBuffer(buf, input);
+    lprintBuffer(buf, input);           // ロック付きの経路を使う（以前はロック無しの printBuffer() を呼んでいた）
     free_Buffer(&buf);
 
     return;
@@ -273,15 +282,9 @@ void  CLogWndDoc::lfprintFormat(int input, char* fmt, ...)
 {
     if (ringBuffer==NULL || pView==NULL || fmt==NULL) return;
 
-    int no = 0, trymax = 100;
-
+    // CCriticalSection の Lock() は取得できるまで待つ．取得に失敗した場合はロック無しで続行しない
     CSingleLock lock(&criticalKey);
-    lock.Lock();
-    while (!lock.IsLocked() && no<trymax) {
-        Sleep(100);
-        lock.Lock();
-        no++;
-    }
+    if (!lock.Lock()) return;
 
     va_list  args;
     va_start(args, fmt);
@@ -300,15 +303,9 @@ void  CLogWndDoc::lprintFormat(char* fmt, ...)
 {
     if (ringBuffer==NULL || pView==NULL || fmt==NULL) return;
 
-    int no = 0, trymax = 100;
-
+    // CCriticalSection の Lock() は取得できるまで待つ．取得に失敗した場合はロック無しで続行しない
     CSingleLock lock(&criticalKey);
-    lock.Lock();
-    while (!lock.IsLocked() && no<trymax) {
-        Sleep(100);
-        lock.Lock();
-        no++;
-    }
+    if (!lock.Lock()) return;
 
     va_list  args;
     va_start(args, fmt);

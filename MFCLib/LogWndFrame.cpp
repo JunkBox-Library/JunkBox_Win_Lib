@@ -83,22 +83,35 @@ int CLogWndFrame::OnCreate(LPCREATESTRUCT lpCreateStruct)
 
 void  CLogWndFrame::OnLogCopy()
 {
+    if (pView==NULL) return;
     CString data = pView->getCopyData();
 
     char* mbstr = ts2mbs((LPCTSTR)data); 
+    if (mbstr==NULL) return;
     size_t size = strlen(mbstr);
-    if (size<=0) {
+    if (size==0) {
         ::free(mbstr);  
         return;
     }
 
     HGLOBAL hMem = ::GlobalAlloc(GHND, size+1);
+    if (hMem==NULL) {
+        ::free(mbstr);
+        DEBUG_ERROR("CLogWndFrame::OnLogCopy(): ERROR: memory allocation error!!\n");
+        return;
+    }
     char* pszptr = (char*)::GlobalLock(hMem);
+    if (pszptr==NULL) {
+        ::GlobalFree(hMem);
+        ::free(mbstr);
+        DEBUG_ERROR("CLogWndFrame::OnLogCopy(): ERROR: memory lock error!!\n");
+        return;
+    }
     memcpy(pszptr, mbstr, size+1);
     ::GlobalUnlock(hMem);
     ::free(mbstr);
 
-    // to Clipboard
+    // to Clipboard（所有者はこのフレームウィンドウ．OpenClipboard 成功後は必ず CloseClipboard する）
     if (!OpenClipboard()) {
         ::GlobalFree(hMem);
         DEBUG_ERROR("CLogWndFrame::OnLogCopy(): ERROR: Clipboad open error!!\n");
@@ -107,21 +120,23 @@ void  CLogWndFrame::OnLogCopy()
     if (!EmptyClipboard()) {
         ::GlobalFree(hMem);
         DEBUG_ERROR("CLogWndFrame::OnLogCopy(): ERROR: Clipboad empty error!!\n");
+        CloseClipboard();
         return;
     }   
     if (!::SetClipboardData(CF_TEXT, hMem)) {
-        ::GlobalFree(hMem);
+        ::GlobalFree(hMem);             // 失敗時は所有権が移っていない
         DEBUG_ERROR("CLogWndFrame::OnLogCopy(): ERROR: Clipboad set error!!\n");
         CloseClipboard();
         return;
     }
-    CloseClipboard();
+    CloseClipboard();                   // 成功時は hMem の所有権は OS に移る
     return;
 }
 
 
 void  CLogWndFrame::OnLogSave()
 {
+    if (pDoc==NULL || pView==NULL) return;
     if (pDoc->save_fname==_T("")) {
         CString mesg;
         mesg.LoadString(IDS_STR_SPECIFY_SAVE_FILE);     // 保存用ファイルを指定する
@@ -150,13 +165,27 @@ void  CLogWndFrame::OnLogClear()
 
 CLogWndFrame*  jbxwl::ExecLogWnd(CMultiDocTemplate* pDocTempl, LPCTSTR title, CAppCallBack* app)
 {   
-    // クラスの取得
-    CLogWndDoc*   pdoc = (CLogWndDoc*)pDocTempl->CreateNewDocument();
-    CLogWndFrame* pfrm = (CLogWndFrame*)pDocTempl->CreateNewFrame((CDocument*)pdoc, NULL);
-    CLogWndView*  pviw = pdoc->GetView();
-    pfrm->pTempl = pDocTempl;
+    if (pDocTempl==NULL) return NULL;
 
-    if (pdoc==NULL || pfrm==NULL || pviw==NULL) return NULL;
+    // クラスの取得
+    CLogWndDoc* pdoc = (CLogWndDoc*)pDocTempl->CreateNewDocument();
+    if (pdoc==NULL) return NULL;
+
+    CLogWndFrame* pfrm = (CLogWndFrame*)pDocTempl->CreateNewFrame((CDocument*)pdoc, NULL);
+    if (pfrm==NULL) {
+        delete pdoc;                    // フレームもビューも無いので直接削除する
+        return NULL;
+    }
+
+    CLogWndView* pviw = pdoc->GetView();
+    if (pviw==NULL) {
+        // フレームは DestroyWindow() で破棄する．ビューが無ければドキュメントは自動では削除されない
+        BOOL hasview = (pdoc->GetFirstViewPosition()!=NULL);
+        pfrm->DestroyWindow();
+        if (!hasview) delete pdoc;
+        return NULL;
+    }
+    pfrm->pTempl = pDocTempl;
 
     pdoc->pView  = pfrm->pView  = pviw;
     pdoc->pFrame = pviw->pFrame = pfrm;
