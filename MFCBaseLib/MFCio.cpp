@@ -13,25 +13,47 @@ using namespace jbxwl;
 
 
 /*
+FILE_ID_INFO（Windows 8 以降）を targetver.h（_WIN32_WINNT=0x0600）を変更せずに使うための定義．
+GetFileInformationByHandleEx() 自体は Windows Vista 以降で使用できる．FileIdInfo を指定して
+未対応の環境で呼び出した場合は失敗する（その場合は 64ビットのファイル ID で判定する）．
+*/
+#define  _JBXWL_FILE_ID_INFO_CLASS   18      // FILE_INFO_BY_HANDLE_CLASS の FileIdInfo
+
+typedef struct _jbxwl_file_id_info {
+    ULONGLONG   VolumeSerialNumber;
+    BYTE        FileId[16];
+} _JBXWL_FILE_ID_INFO;
+
+
+/*
 static int  _is_same_file(HANDLE ha, HANDLE hb)
 
 2つのハンドルが同一のファイル（別名，ハードリンクを含む）を指すかどうかを判定する．
 
+両方のハンドルについて，128ビットのファイル ID（FileIdInfo．ボリュームのシリアル番号を含む）を取得できれば
+それで比較する．どちらかで取得できない場合は，両方とも 64ビットのファイル ID（BY_HANDLE_FILE_INFORMATION）で
+比較する（2つのファイルを必ず同じ方式で比較する）．
+
+ReFS では 64ビットのファイル ID が一意でない場合がある．ただし ReFS は Windows 8 以降でしか使えず，
+その環境では 128ビットの ID を取得できるので，通常は 64ビットの判定には戻らない．
+
 @retval 1   同一のファイル．
 @retval 0   別のファイル．
-@retval -1  ファイル情報を取得できず判定できない．
+@retval -1  ファイル情報を取得できず判定できない（呼び出し側は別のファイルとはみなさない）．
 */
 static int  _is_same_file(HANDLE ha, HANDLE hb)
 {
-#if defined(_WIN32_WINNT) && _WIN32_WINNT>=0x0602
-    // 128ビットのファイル ID（ReFS 等でも一意）
-    FILE_ID_INFO ia, ib;
-    if (GetFileInformationByHandleEx(ha, FileIdInfo, &ia, sizeof(ia)) &&
-        GetFileInformationByHandleEx(hb, FileIdInfo, &ib, sizeof(ib))) {
-        if (ia.VolumeSerialNumber==ib.VolumeSerialNumber && !memcmp(&ia.FileId, &ib.FileId, sizeof(FILE_ID_128))) return 1;
+    // 128ビットのファイル ID
+    _JBXWL_FILE_ID_INFO ia, ib;
+    memset(&ia, 0, sizeof(ia));
+    memset(&ib, 0, sizeof(ib));
+    if (GetFileInformationByHandleEx(ha, (FILE_INFO_BY_HANDLE_CLASS)_JBXWL_FILE_ID_INFO_CLASS, &ia, sizeof(ia)) &&
+        GetFileInformationByHandleEx(hb, (FILE_INFO_BY_HANDLE_CLASS)_JBXWL_FILE_ID_INFO_CLASS, &ib, sizeof(ib))) {
+        if (ia.VolumeSerialNumber==ib.VolumeSerialNumber && !memcmp(ia.FileId, ib.FileId, sizeof(ia.FileId))) return 1;
         return 0;
     }
-#endif
+
+    // 64ビットのファイル ID
     BY_HANDLE_FILE_INFORMATION ia2, ib2;
     if (!GetFileInformationByHandle(ha, &ia2) || !GetFileInformationByHandle(hb, &ib2)) return -1;
     if (ia2.dwVolumeSerialNumber==ib2.dwVolumeSerialNumber &&
