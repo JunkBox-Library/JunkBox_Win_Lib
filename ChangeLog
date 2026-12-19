@@ -11,16 +11,36 @@ next (v1.5.3 の次の版．バージョン番号は未定)
         移行: ソース中の JBXWL_DEFAULT_SMSZIE を JBXWL_DEFAULT_SMSIZE に置換する (WinSMTool.h)
     get_dir_files_rcsv_t() はリパースポイント（シンボリックリンク，ジャンクション）のディレクトリを辿らない．
         リンク自体は一覧に含めるが，その中は再帰的に検索しない (WinTools.cpp)
+    CWinSharedMem の共有メモリを新しい管理形式（形式バージョン 2）に変更 (WinSMTool.h/.cpp)
+        共有メモリの先頭 32バイトに管理情報 (magic, version, header_size, 論理容量, 有効長, 状態) を置き，
+        その後ろにデータを置く．初期化と検証は名前付きミューテックスの下で行う．
+        既存の共有メモリと形式・論理容量が一致しない場合は接続を拒否し，既存のデータと管理情報は変更しない
+        （以前は容量が異なると先に作成された側のサイズで動作していた）．
+        put() は空き容量が足りない場合は全体を書き込まない．get() はコピーに成功した場合だけ有効長を 0 にする．
+        論理容量の上限は JBXWL_SM_MAX_SIZE．
+        [移行の注意]
+        共有メモリとミューテックスの名前に "_JBXWL_SM_V2" を付けるので，旧形式（v1.5.3 まで: 名前そのままと
+        <名前>_SZ）とは別のオブジェクトになる．旧版と新版のプロセスの間ではデータを交換できない．
+        共有メモリを使う全てのプログラムをこの版で再ビルドし，同じ名前には同じ容量を指定すること．
     CWinSharedMem::get() に負の戻り値を追加
-        -1 未初期化, -2 ロック失敗, -3 共有された長さの破損（長さを 0 に戻す）, -4 コピー失敗（データは保持）
+        -1 未初期化（接続を拒否された場合を含む）, -2 ロック失敗, -3 有効長の破損（有効長を 0 に戻す）,
+        -4 コピー失敗（データは保持）, -5 接続後に管理情報（形式または論理容量）が変化した（何も変更しない）
     copyFileWithCounter() に戻り値 -4（サイズが INT_MAX を超える），-5（コピー元とコピー先が同一のファイル，
         または同一でないことを確認できない）を追加．どちらもコピー先は変更しない．既存の戻り値は変更なし (MFCio.cpp)
     SaveToClipboard() は有効なメインウィンドウが無い場合はクリップボードを変更せずに何もしない (WinTools.cpp)
     WaitPidTerm() は待機に失敗した場合 (WAIT_FAILED) FALSE を返す (MFCTool.cpp)
     CLogWndDoc::writeLogFile() は書き込み/クローズの失敗時に -3 を返す (LogWndDoc.cpp)
     CNiJTextTool::readFile() は長すぎるジョイント名を切り詰めず，その行を無効 (joint=-1) とする (NiJTextTool.cpp)
-    CNiVMDTool::readFile() はヘッダの件数がファイルの残りサイズを超える場合は完全なレコードまでを読み込み，
-        24時間分 (30fps) を超えるフレーム番号のファイルは拒否する (NiVMDTool.cpp)
+    CNiVMDTool::readFile() はヘッダの件数分のレコードが揃っていないファイル（途中で切れたファイル）を拒否し，
+        一部だけを読み込むことはしない．ボーンのレコードの後ろに続くセクション（表情など）は拒否の理由にしない．
+        24時間分 (30fps) を超えるフレーム番号のファイルも拒否する (NiVMDTool.cpp)
+    CNiJTextTool::readFile() は 1フレームのジョイント数が NI_TOTAL_JOINT_NUM*4 を超えるファイル，
+        累積時間が INT_MAX ms を超えるファイルを拒否する (NiJTextTool.cpp)
+    CNiBVHTool::readFile() はフレーム時間が負・非有限，または最終フレームの時刻が INT_MAX ms を超えるファイルを拒否する
+    makeFramesData() は総確保量が NI_FRAMES_DATA_MAX_BYTES (1GiB) を超える要求，フレーム数 0以下を拒否する (NiJointsTool.cpp)
+    CWinAudioStream: キャプチャスレッドと読み出しが共有する資源を参照カウント付きのコンテキストに分離した．
+        stopCapture() はスレッドの終了を最大 10秒待ち，終了を確認できない場合もスレッドが使う資源を解放しない
+        （スレッドが終了時に解放する）．公開メンバ関数のシグネチャは変更していない (WinAudioStream.h/.cpp)
 
     [不具合の修正]
     WinTools: mbs2ts の変換長，文字コード変換の戻り値検査と確保方法，file_size_t の 64bit 化，
@@ -31,7 +51,8 @@ next (v1.5.3 の次の版．バージョン番号は未定)
     WinDLLTool: メモリ確保失敗・範囲外インデックスの検査
     WinAudioStream: 停止処理（スレッドの終了待ち，バッファの回収），waveOut の Reset/Unprepare，
         DMO のメディアタイプの解放，WAVEFORMATEX の cbSize の検査，資源の解放
-    MFCio: copyFileWithCounter の同一ファイル検出（ハードリンクを含む）と切り詰め前の確認，
+    MFCio: copyFileWithCounter の同一ファイル検出（ハードリンクを含む．128bit のファイル ID を実行時に取得し，
+        取得できない場合は 64bit の ID で比較する）と切り詰め前の確認，
         copyFPWithCounter の部分書き込み・エラー・合計値の溢れの検査
     ExClass: Doc/Frame/View 生成失敗時の NULL 検査と後始末 (delete pfrm を DestroyWindow に変更)，
         ファイル/フォルダ選択ダイアログのバッファと戻り値の検査
@@ -46,6 +67,9 @@ next (v1.5.3 の次の版．バージョン番号は未定)
         MakeChildCounter で既存の子カウンタを処分，削除時のグローバルカウンタの無効ポインタ防止
     NiJTextTool/NiVMDTool/NiBVHTool/NiFileTool: EOF での無限ループ，VMD レコードの読み込み（32bit float），
         1フレームのみのデータ，補間時刻の基準 (start_time)，同時刻フレームの 0除算，範囲検査
+    NiFileTool: writeBVHFile のフレーム数・チャンネル数・ジョイント数の検査とサイズ計算の溢れの検査，失敗時の後始末
+    NiVMDTool: convert2FrameData のソートを安定ソート (std::stable_sort) に変更（結果の順序は従来と同じ）
+    NiBVHTool: JunkBox_Lib++ v1.11.3 以降の CBVHTool::getPosData()/getQuaternion() が new[] で返す配列を delete[] で解放する
     KinectDevice/KinectFaceTracker: get_depth の Y座標マップ，NuiShutdown の順序，LockRect の検査，
         scale の補正位置（Kinect SDK 依存部はビルド未検証）
 
