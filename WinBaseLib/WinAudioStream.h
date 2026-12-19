@@ -39,8 +39,10 @@ class CWinAudioStream
 
 キャプチャスレッドと読み出し (Read) が使う資源（バッファ，イベント，メディアオブジェクトの参照）は
 参照カウント付きのキャプチャコンテキストにまとめ，このオブジェクトとキャプチャスレッドがそれぞれ参照を持つ．
-キャプチャスレッドはこのオブジェクト自体には触れない．stopCapture() でスレッドの終了を確認できない場合
-（待機の失敗やタイムアウト）は，このオブジェクト側の参照だけを手放し，コンテキストはスレッドが終了時に解放する．
+キャプチャスレッドはこのオブジェクト自体には触れない．
+stopCapture() はスレッドの終了を最大 10秒待つ．終了を確認できない場合は停止要求中としてスレッドとコンテキストを保持し，
+終了を確認できるまで startCapture() を拒否する（同じメディアオブジェクトを新旧のスレッドが同時に使わない）．
+破棄時に終了を確認できない場合は，このオブジェクト側の参照だけを手放し，コンテキストはスレッドが終了時に解放する．
 したがって，スレッドの終了を確認できないまま破棄しても，スレッドが解放済みの資源を参照することはない．
 
 破棄と，他のスレッドからの Read()/Write() などの呼び出しを同時に行ってはならない（呼び出し側で同期すること）．
@@ -112,18 +114,22 @@ public:
     STDMETHODIMP Clone(IStream**)      { return E_NOTIMPL;}
 
 private:
-    CRITICAL_SECTION    m_lock;         // m_ctx の受け渡しを保護する
+    CRITICAL_SECTION    m_lock;         // m_ctx，m_captureThread，m_state，m_streamData，m_inputActive の受け渡しを保護する
+    CRITICAL_SECTION    m_ctrl;         // startCapture()/stopCapture() を直列化する（スレッドの終了待ちの間も保持する）
 
     UINT                m_cRef;         // Number of references
     IMediaObject*       m_pMediaObj;
 
 private:    // Input
     WinAudioCaptureContext* m_ctx;      // キャプチャ中（または停止後スレッド終了待ち）のコンテキスト
-    CWinThread*         m_captureThread;
-    ULONG               m_readBufferCount;
+    CWinThread*         m_captureThread;    // スレッドの終了を確認するまで保持する
+    ULONG               m_readBufferCount;  // 最後に終了したセッションの読み出しバイト数
+    int                 m_state;        // IDLE / RUNNING / STOPPING（停止要求後，スレッドの終了未確認）
+    LONG                m_inputActive;  // 実行中の input() の数
 
     WinAudioCaptureContext* acquireContext(void);   // m_ctx の参照を 1つ増やして返す
     BOOL    stopCaptureThread(void);    // stopCapture() の本体．スレッドの終了を確認できた（またはキャプチャしていない）場合 TRUE
+    BOOL    reapThread(DWORD wait);     // 終了したスレッドを回収して IDLE にする（m_ctrl を取得して呼ぶ）
 
 private:    // Output
     static const UINT   MaxOutputBuffers = 2*1024*1024; 
