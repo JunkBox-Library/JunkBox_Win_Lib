@@ -67,6 +67,13 @@ BOOL  CNiBVHTool::readFile(FILE* fp)
         clear_data();
         return FALSE;
     }
+    // フレーム時間 (ms) が int の範囲に収まることを確認する
+    double lastms = bvh_tool->frame_time*1000.0*(double)(bvh_tool->frame_num - 1);
+    if (!_finite(bvh_tool->frame_time) || bvh_tool->frame_time<0.0 || !_finite(lastms) || lastms>(double)INT_MAX) {
+        DEBUG_ERROR("CNiBVHTool::readFile(): ERROR: invalid frame time.\n");
+        clear_data();
+        return FALSE;
+    }
 
     //
     joints_num = bvh_tool->joint_num;
@@ -94,13 +101,13 @@ BOOL  CNiBVHTool::readFile(FILE* fp)
         framesData[i].msec = (int)(bvh_tool->frame_time*i*1000);    // フレーム時間 ms
         framesData[i].jnum = joints_num;                            // Joint の数
 
-        posVect = bvh_tool->getPosData(i);
-        rotQuat = bvh_tool->getQuaternion(i);
-        if (posVect==NULL || rotQuat==NULL) {
-            if (posVect!=NULL) free(posVect);
-            if (rotQuat!=NULL) free(rotQuat);
-            posVect = NULL;
-            rotQuat = NULL;
+        // JunkBox_Lib++ v1.11.3 以降，getPosData()/getQuaternion() は new[] で確保した配列を返す（delete[] で解放する）．
+        // 基底クラスの posVect/rotQuat（malloc で確保し free で解放する）には入れずに一時変数で扱う．
+        Vector<double>*     pos = bvh_tool->getPosData(i);
+        Quaternion<double>* rot = bvh_tool->getQuaternion(i);
+        if (pos==NULL || rot==NULL) {
+            deleteArrayNull(pos);
+            deleteArrayNull(rot);
             del_tList(&namelist);
             clear_data();
             return FALSE;
@@ -110,19 +117,17 @@ BOOL  CNiBVHTool::readFile(FILE* fp)
         for (int j=0; j<bvh_tool->joint_num; j++) {
             jdata[j].joint  = BVHJoint2NiJointNum(namelist, bvh_tool->joint_name[j]);
             jdata[j].index  = i;
-            jdata[j].vect.x = posVect[j].z;
-            jdata[j].vect.y = posVect[j].x;
-            jdata[j].vect.z = posVect[j].y;
+            jdata[j].vect.x = pos[j].z;
+            jdata[j].vect.y = pos[j].x;
+            jdata[j].vect.z = pos[j].y;
             jdata[j].vect.c = 1.0;
-            jdata[j].quat   = rotQuat[j];
+            jdata[j].quat   = rot[j];
             jdata[j].quat.c = 1.0;
         }
 
         //
-        free(posVect);
-        free(rotQuat);
-        posVect = NULL;
-        rotQuat = NULL;
+        deleteArrayNull(pos);
+        deleteArrayNull(rot);
     }
 
     /*

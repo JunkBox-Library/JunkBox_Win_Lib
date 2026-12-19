@@ -209,6 +209,10 @@ void        NiSetOpenNI2JointNums(void);
 // Frame
 //NiFrameData* makeFramesData(int frame, int  jnum);
 //NiFrameData* makeVarFrameData(int frame, int* jnum, int* frtm=NULL);
+// makeFramesData() が一度に確保するフレームデータの総量の上限（単位: バイト．1GiB）．
+// 異常なフレーム数・ジョイント数による不合理な確保要求（特に 32bit 構成）を拒否するための暫定値．
+#define      NI_FRAMES_DATA_MAX_BYTES   (1024*1024*1024)
+
 NiFrameData* makeFramesData(int frame, int joint_num, int* frame_num);
 void         freeFramesData(NiFrameData* frmdata, int frm_num);
 

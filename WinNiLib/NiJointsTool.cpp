@@ -717,11 +717,18 @@ NiFrameData*  jbxwl::makeVarFrameData(int frame, int* joint_num, int* frame_num)
 */
 NiFrameData*  jbxwl::makeFramesData(int frame, int jnum, int* frame_num)
 {
-    if (jnum<0) return NULL;    // 0 is OK for dummy
+    if (frame<=0 || jnum<0) return NULL;    // jnum==0 is OK for dummy
 
-    NiFrameData* frmdata = (NiFrameData*)malloc(frame*sizeof(NiFrameData));
+    // 総確保量を 64bit で計算し，上限 (NI_FRAMES_DATA_MAX_BYTES) を超える要求は拒否する（32bit 構成を含む）
+    unsigned __int64 total = (unsigned __int64)frame*sizeof(NiFrameData) + (unsigned __int64)frame*jnum*sizeof(NiJointData);
+    if (total>(unsigned __int64)NI_FRAMES_DATA_MAX_BYTES || total>(unsigned __int64)((size_t)-1)/2) {
+        DEBUG_ERROR("jbxwl::makeFramesData(): ERROR: too large allocation request (frame = %d, joint = %d).\n", frame, jnum);
+        return NULL;
+    }
+
+    NiFrameData* frmdata = (NiFrameData*)malloc((size_t)frame*sizeof(NiFrameData));
     if (frmdata==NULL) return NULL;
-    memset(frmdata, 0, frame*sizeof(NiFrameData));
+    memset(frmdata, 0, (size_t)frame*sizeof(NiFrameData));
 
     for (int i=0; i<frame; i++) {
         if (frame_num!=NULL) {
@@ -735,7 +742,7 @@ NiFrameData*  jbxwl::makeFramesData(int frame, int jnum, int* frame_num)
         frmdata[i].jnum = jnum;
 
         if (frmdata[i].jnum>0) {
-            frmdata[i].jdat = (NiJointData*)malloc(frmdata[i].jnum*sizeof(NiJointData));
+            frmdata[i].jdat = (NiJointData*)malloc((size_t)frmdata[i].jnum*sizeof(NiJointData));
             if (frmdata[i].jdat==NULL) {
                 freeFramesData(frmdata, frame);
                 return NULL;
@@ -746,6 +753,7 @@ NiFrameData*  jbxwl::makeFramesData(int frame, int jnum, int* frame_num)
                 frmdata[i].jdat[j].index = -1;
                 frmdata[i].jdat[j].vect.init(-1.0);
                 frmdata[i].jdat[j].quat.init(-1.0);
+                frmdata[i].jdat[j].angl  = 0.0;
             }
         }
         else {

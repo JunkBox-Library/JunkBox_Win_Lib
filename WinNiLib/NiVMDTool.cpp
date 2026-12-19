@@ -1,6 +1,7 @@
 ﻿
 #include "NiVMDTool.h"
 #include <io.h>
+#include <algorithm>
 
 
 using namespace jbxl;
@@ -212,7 +213,9 @@ void  CNiVMDTool::clear_data(void)
 //
 #define  VMD_FILE_JOINT_DATA_SIZE   (15 + 4 + 4*7 + 64)
 
-// 受け付ける最大のフレーム番号（30fps で 24時間分）．これを超えるデータは異常として拒否する．
+// 受け付ける最大のフレーム番号（単位: フレーム．VMD_FARME_RATE(30fps) で 24時間分 = 2,592,000）．
+// 暫定の上限．これを超えるデータは異常として拒否する．フレーム時間 (ms) の計算と，
+// 再生用フレームデータの確保量（1フレーム 24バイト程度）を合理的な範囲に収めるための値．
 #define  VMD_MAX_FRAME_NUMBER       (VMD_FARME_RATE*60*60*24)
 
 
@@ -254,8 +257,9 @@ BOOL  CNiVMDTool::readFile(FILE* fp)
 
 VMDファイルを読み込む．
 
-ヘッダのデータ数がファイルの残りのサイズを超える場合（途中で切れたファイル）は，
-完全に読み込めるレコードまでとする．フレーム番号が VMD_MAX_FRAME_NUMBER を超える場合は FALSE を返す．
+ボーンのキーフレームのレコード（ヘッダの件数分）が全て揃っていない（途中で切れた）ファイルは FALSE を返す．
+部分的には読み込まない．レコードの後ろにある他のセクション（表情，カメラ等）や末尾のデータは解析しないが，
+不正とはみなさない．フレーム番号が VMD_MAX_FRAME_NUMBER を超える場合も FALSE を返す．
 */
 BOOL  CNiVMDTool::readFile(FILE* fp)
 {
@@ -273,15 +277,25 @@ BOOL  CNiVMDTool::readFile(FILE* fp)
     if (cur<0 || len<0 || len<cur) return FALSE;
     unsigned __int64 avail = (unsigned __int64)(len - cur)/VMD_FILE_JOINT_DATA_SIZE;
     if ((unsigned __int64)vmd_header.data_num>avail) {
-        DEBUG_WARN("CNiVMDTool::readFile(): WARNING: data number (%u) exceeds file size. truncated to %u.\n",
+        DEBUG_ERROR("CNiVMDTool::readFile(): ERROR: file is truncated (data number = %u, complete records = %u).\n",
                                                             vmd_header.data_num, (unsigned int)avail);
-        vmd_header.data_num = (unsigned int)avail;
-        if (vmd_header.data_num==0) return FALSE;
+        free_data();
+        return FALSE;
     }
 
     unsigned int datnum = vmd_header.data_num;
     vmd_frames = readJointsData(fp, datnum);                // 全フレームのデータ
-    if (vmd_frames==NULL) return FALSE;
+    if (vmd_frames==NULL) {
+        free_data();
+        return FALSE;
+    }
+    if (datnum!=vmd_header.data_num) {                      // 読み込み中に終わった（途中で切れている）
+        DEBUG_ERROR("CNiVMDTool::readFile(): ERROR: failed to read all records (%u / %u).\n", datnum, vmd_header.data_num);
+        ::free(vmd_frames);
+        vmd_frames = NULL;
+        free_data();
+        return FALSE;
+    }
     vmd_datnum = datnum;
 
     for (unsigned int i=0; i<vmd_datnum; i++) {
@@ -458,7 +472,15 @@ NiFrameData*  CNiVMDTool::getFramesData(void)
 
     /**/
     // 最終フレーム番号が 0（キーフレームが 1つ）の場合も 1フレームは再生できるようにする
-    dmy_frmnum = (unsigned int)(framesData[frames_num-1].frmn*rate_frame);
+    double dmyfrm = (double)framesData[frames_num-1].frmn*rate_frame;
+    if (!_finite(dmyfrm) || dmyfrm<0.0 || dmyfrm>(double)VMD_MAX_FRAME_NUMBER || rate_frame<=0.0) {
+        DEBUG_ERROR("CNiVMDTool::getFramesData(): ERROR: invalid frame number (%f).\n", dmyfrm);
+        ::freeFramesData(framesData, frames_num);
+        framesData = NULL;
+        frames_num = 0;
+        return NULL;
+    }
+    dmy_frmnum = (unsigned int)dmyfrm;
     if (dmy_frmnum==0) dmy_frmnum = 1;
     dmy_frames = makeFramesData((int)dmy_frmnum, 0, NULL);
     if (dmy_frames==NULL) {
@@ -503,20 +525,15 @@ NiFrameData*  CNiVMDTool::convert2FrameData(VMDJointData* motion_data, unsigned 
     framenum = 0;
     if (motion_data==NULL || datanum<=0) return NULL;
 
-    // VMDのデータをフレーム番号でソート
-    VMDJointData swap_motion;
-    unsigned int k = datanum - 1;
-    while (k>0) {
-        unsigned int j = 0;
-        for (unsigned int i=0; i<k; i++) {
-            if (motion_data[i].frm_num>motion_data[i+1].frm_num) {
-                swap_motion      = motion_data[i];
-                motion_data[i]   = motion_data[i+1];
-                motion_data[i+1] = swap_motion;
-                j = i;
-            }
-        }
-        k = j;
+    // VMDのデータをフレーム番号でソート．同じフレーム番号のレコードはファイル上の順序を保つ（安定ソート）．
+    // 以前のバブルソート（隣接要素の > による交換）と同じ順序になる．
+    try {
+        std::stable_sort(motion_data, motion_data + datanum,
+            [](const VMDJointData& a, const VMDJointData& b) { return a.frm_num<b.frm_num; });
+    }
+    catch (...) {
+        DEBUG_ERROR("CNiVMDTool::convert2FrameData(): ERROR: failed to sort data.\n");
+        return NULL;
     }
 
     // 一意的なフレーム数を数える

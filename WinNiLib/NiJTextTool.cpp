@@ -96,6 +96,12 @@ static void  _parse_jtext_joint_line(const char* line, NiJointData* jdat, int in
 }
 
 
+// 1フレーム当たりのジョイント数の暫定の上限（単位: 個）．
+// 書き出し (writeCurrentData) は最大 NI_TOTAL_JOINT_NUM 個なので，その 4倍を超えるファイルは異常として拒否する
+// （1フレームのジョイント数 x フレーム数 の確保量を抑えるため）．
+#define  NI_JTEXT_MAX_JOINTS_PER_FRAME  (NI_TOTAL_JOINT_NUM*4)
+
+
 #define  _IS_JTEXT_TIME_LINE(b)   ((b)[0]>='0' && (b)[0]<='9')    // 行頭が数字の場合はフレーム時間
 #define  _IS_JTEXT_JOINT_LINE(b)  ((b)[0]==' ')                   // 行頭が空白の場合はジョイントデータ
 
@@ -144,7 +150,7 @@ BOOL  CNiJTextTool::readFile(FILE* fp)
         free_Buffer(&buf);
         return FALSE;
     }
-    if (joints>NI_TOTAL_JOINT_NUM*4) {      // 異常に多いジョイント数は拒否する
+    if (joints>NI_JTEXT_MAX_JOINTS_PER_FRAME) {     // 異常に多いジョイント数は拒否する
         DEBUG_WARN("CNiJTextTool::readFile(): WARNING: too many joints in a frame (%d).\n", joints);
         free_Buffer(&buf);
         return FALSE;
@@ -195,7 +201,7 @@ BOOL  CNiJTextTool::readFile(FILE* fp)
         return FALSE;
     }
 
-    int  prvms = 0;
+    __int64 prvms = 0;
     int  frm   = -1;                    // 読み込み中のフレーム
     int  jcnt  = 0;                     // 読み込み中のフレームのジョイント数
     while (fgets_Buffer(&buf, fp)>0) {
@@ -204,14 +210,26 @@ BOOL  CNiJTextTool::readFile(FILE* fp)
             frm++;
             jcnt = 0;
 
-            int nowms = atoi((char*)buf.buf);
+            // 時刻 (ms) は 64bit で計算し，累積が int の範囲を超えるファイルは拒否する
+            __int64 nowms = _strtoi64((char*)buf.buf, NULL, 10);
+            if (nowms<0 || nowms>INT_MAX) nowms = 0;
             if (frm==0) prvms = nowms;
-            int msec = nowms - prvms;
+            __int64 msec = nowms - prvms;
             if (msec<0) msec += 60000;  // + 60sec
+            if (msec<0) msec = 0;
             prvms = nowms;
 
             if (frm==0) framesData[0].msec = 0;
-            else        framesData[frm].msec = framesData[frm-1].msec + msec;
+            else {
+                __int64 total = (__int64)framesData[frm-1].msec + msec;
+                if (total>INT_MAX) {
+                    DEBUG_ERROR("CNiJTextTool::readFile(): ERROR: frame time overflow.\n");
+                    free_Buffer(&buf);
+                    clear_data();
+                    return FALSE;
+                }
+                framesData[frm].msec = (int)total;
+            }
             framesData[frm].frmn = framesData[frm].msec;
         }
         else if (_IS_JTEXT_JOINT_LINE(buf.buf) && frm>=0) {

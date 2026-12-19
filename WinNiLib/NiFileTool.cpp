@@ -318,16 +318,41 @@ BOOL  CNiFileTool::writeBVHFile(LPCTSTR fname, BVHSaveParam param)
     else {
         return FALSE;
     }
+    if (hrchy==NULL) return FALSE;
     if (param.fps<10)      param.fps = 10;
     else if (param.fps>60) param.fps = 60;
 
+    // 再生時間からフレーム数への変換（範囲を確認する）
     double frmitm = 1000.0/param.fps;       // msec
-    int    frmnum = (int)(frameTool->getPlayBackTime()/frmitm) + 1;
+    double frmdbl = (double)frameTool->getPlayBackTime()/frmitm + 1.0;
+    if (!_finite(frmdbl) || frmdbl<1.0 || frmdbl>(double)INT_MAX) {
+        del_tTree(&hrchy);
+        return FALSE;
+    }
+    int frmnum = (int)frmdbl;
 
     //
     CBVHTool* bvh_tool = new CBVHTool();
 
-    bvh_tool->setHierarchy(hrchy);
+    bvh_tool->setHierarchy(hrchy);          // hrchy の所有権は bvh_tool に移る
+
+    // ジョイント数・チャンネル数と，各ジョイントのチャンネルが範囲内にあることを確認する
+    BOOL valid = (bvh_tool->joint_num>0 && bvh_tool->channels>0 &&
+                  bvh_tool->channel_num!=NULL && bvh_tool->channel_idx!=NULL && bvh_tool->flex_joint.buf!=NULL);
+    for (int j=0; valid && j<bvh_tool->joint_num; j++) {
+        int num = bvh_tool->channel_num[j];
+        int idx = bvh_tool->channel_idx[j];
+        if (num<0 || idx<0 || idx>bvh_tool->channels-num || (__int64)(idx+num)*2>(__int64)bvh_tool->flex_joint.vldsz) valid = FALSE;
+    }
+    // モーションデータのサイズとインデックス (f*channels + index + k) が int と size_t の範囲に収まること
+    if (valid && (__int64)frmnum*bvh_tool->channels>(__int64)INT_MAX) valid = FALSE;
+    if (valid && (unsigned __int64)frmnum*bvh_tool->channels*sizeof(double)>(unsigned __int64)((size_t)-1)/2) valid = FALSE;
+    if (!valid) {
+        DEBUG_ERROR("CNiFileTool::writeBVHFile(): ERROR: invalid hierarchy or too many frames.\n");
+        delete(bvh_tool);
+        return FALSE;
+    }
+
     bvh_tool->frame_num  = frmnum;
     bvh_tool->frame_time = frmitm/1000.0;   // sec
     bvh_tool->state      = 0;
@@ -344,7 +369,7 @@ BOOL  CNiFileTool::writeBVHFile(LPCTSTR fname, BVHSaveParam param)
     }
     memset(bvh_tool->offset, 0, len);
 
-    len = sizeof(double)*frmnum*bvh_tool->channels;
+    len = sizeof(double)*(size_t)frmnum*(size_t)bvh_tool->channels;
     bvh_tool->motion = (double*)malloc(len);
     if (bvh_tool->motion==NULL) {
         delete(bvh_tool);
@@ -357,6 +382,10 @@ BOOL  CNiFileTool::writeBVHFile(LPCTSTR fname, BVHSaveParam param)
     //
     double r2d = 180.0/PI;
     tList* namelist = setBVHJointName();
+    if (namelist==NULL) {
+        delete(bvh_tool);
+        return FALSE;
+    }
 
     Vector<double>     vt[NI_TOTAL_JOINT_NUM];
     Quaternion<double> qt[NI_TOTAL_JOINT_NUM];
