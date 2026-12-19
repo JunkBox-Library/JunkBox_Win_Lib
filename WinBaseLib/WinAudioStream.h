@@ -21,6 +21,8 @@ Original Sample is KinectAudioStream.h (Kinect Developer Toolkit)
 // Lib
 #pragma comment(lib, "avrt.lib")
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "Msdmo.lib")       // MoFreeMediaType
+#pragma comment(lib, "amstrmid.lib")    // FORMAT_WaveFormatEx
 
 
 //
@@ -102,8 +104,8 @@ private:
 private:    // Input
     static const UINT   MaxReadBuffers = 20;
 
-    HANDLE              m_hStopEvent;
-    HANDLE              m_hDataReady;
+    HANDLE              m_hStopEvent;   // 手動リセット．停止中（またはスレッドの異常終了後）はシグナル状態．破棄時までクローズしない
+    HANDLE              m_hDataReady;   // 自動リセット．破棄時までクローズしない
 
     CWinThread*         m_captureThread;
 
