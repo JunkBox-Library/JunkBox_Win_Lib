@@ -42,7 +42,12 @@ void  DLLModule::init(LPCTSTR fname, int n)
     hmod     = NULL;
     pgetinfo = NULL;
     pfunc    = NULL;
-    if (fnum>0) pfunc = (void**)malloc(sizeof(void*)*fnum);
+    if (fnum>0) {
+        pfunc = (void**)malloc(sizeof(void*)*fnum);
+        if (pfunc==NULL) fnum = 0;      // 確保失敗．get_module_info() は FALSE を返す
+        else memset(pfunc, 0, sizeof(void*)*fnum);
+    }
+    else fnum = 0;
 }
 
 
@@ -81,8 +86,13 @@ BOOL  DLLModule::set_funcname(LPCTSTR fname, int n)
     if (fnum>0 && pfunc!=NULL) ::free(pfunc);
     pfunc = NULL;
 
-    fnum = n;
-    if (fnum>0) pfunc = (void**)malloc(sizeof(void*)*fnum);
+    fnum = 0;
+    if (n>0) {
+        pfunc = (void**)malloc(sizeof(void*)*n);
+        if (pfunc==NULL) return FALSE;  // 確保失敗．fnum は 0 のまま
+        memset(pfunc, 0, sizeof(void*)*n);
+        fnum = n;
+    }
 
     if (fname==NULL || n<=0) return FALSE;
     return TRUE;
@@ -107,12 +117,14 @@ BOOL  DLLModule::set_funcname(LPCTSTR fname, int n)
 */
 BOOL  DLLModule::get_module_info(tList* lp)
 {
-    if (lp==NULL) return FALSE;
+    if (lp==NULL || lp->ldat.ptr==NULL) return FALSE;
     if (funcname==_T("")) return FALSE;
+    if (fnum<=0 || pfunc==NULL) return FALSE;
 
     status   = 0;
     hmod = (HMODULE)(lp->ldat.ptr);
     char* mbstr = ts2mbs(funcname);
+    if (mbstr==NULL) return FALSE;
     pgetinfo = (FUNC_STRING)GetProcAddress(hmod, mbstr);
     ::free(mbstr);
     if (pgetinfo==NULL) return FALSE;
@@ -124,7 +136,8 @@ BOOL  DLLModule::get_module_info(tList* lp)
     pfunc[0] = (void*)pgetinfo;
     for (int i=1; i<fnum; i++) {
         char* nfn = (*pgetinfo)(i);
-        void* pfn = (void*)GetProcAddress(hmod, nfn);
+        void* pfn = NULL;
+        if (nfn!=NULL) pfn = (void*)GetProcAddress(hmod, nfn);
         pfunc[i] = pfn;
         //if (pfn==NULL) {
         //  status = -1;
@@ -141,13 +154,14 @@ BOOL  DLLModule::get_module_info(tList* lp)
 /**
     機能：DLL中の n番目の関数へのポインタを得る．関数の型は外部で決める
 
-    引数：求める関数の番号．0 〜 fnum-1
+    引数：求める関数の番号．0 〜 fnum-1．fnum 以上の場合は従来どおり 0番目（情報取得関数）を返す．
 
-    戻り値：関数へのポインタ．
+    戻り値：関数へのポインタ．未初期化，または n が負の場合は NULL．
 */
 void*  DLLModule::get_funcptr(int n)
-{   
-    if (status<=0) return NULL;
+{
+    if (status<=0 || pfunc==NULL || fnum<=0) return NULL;
+    if (n<0) return NULL;
 
     if (n>=fnum) n = 0;
     return pfunc[n];
@@ -305,15 +319,17 @@ void  DLLModuleTBL::make_module_tbl(LPCTSTR fname, int m)
     tList* lm = lp;
 
     vnum = 0;
-    if (fname==NULL) return;
+    if (fname==NULL || tnum<=0) return;
 
     dllmod = (DLLModule**)malloc(sizeof(DLLModule*)*tnum);
     if (dllmod==NULL) return;
+    memset(dllmod, 0, sizeof(DLLModule*)*tnum);
 
     int n = 0;
     if (m<=0) m = 1;
     while (lm!=NULL) {
-        dllmod[n] = this->new_module(fname, m); 
+        dllmod[n] = this->new_module(fname, m);
+        if (dllmod[n]==NULL) break;
         int ret = dllmod[n]->get_module_info(lm);
         if (ret) {
             n++;
