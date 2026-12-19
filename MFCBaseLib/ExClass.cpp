@@ -37,28 +37,39 @@ Document, Frame, View の組み合わせを作成する．
 */
 CExFrame*  jbxwl::CreateDocFrmView(CMultiDocTemplate* pDocTempl, CAppCallBack* papp)
 {
+    if (pDocTempl==NULL) {
+        DEBUG_ERROR("jbxwl::CreateDocFrmView(): ERROR: Template is NULL\n");
+        return NULL;
+    }
+
     // クラスの取得
     CExDocument* pdoc = (CExDocument*)pDocTempl->CreateNewDocument();
-    CExFrame*    pfrm = (CExFrame*)pDocTempl->CreateNewFrame(pdoc, NULL);
-    CExView*     pviw = (CExView*)pdoc->GetView();
-
-    bool rslt = SetExLink(pdoc, pfrm, pviw, papp);
-    if (!rslt) {
-        if (pdoc!=NULL) {
-            DEBUG_ERROR("jbxwl::CreateDocFrmView(): ERROR: Document is NULL\n");
-            deleteNull(pdoc);
-        }
-        if (pviw!=NULL) {
-            DEBUG_ERROR("jbxwl::CreateDocFrmView(): ERROR: View is NULL\n");
-            deleteNull(pviw);
-        }
-        if (pfrm!=NULL) {
-            DEBUG_ERROR("jbxwl::CreateDocFrmView(): ERROR: Frame is NULL\n");
-            deleteNull(pfrm);
-        }
-        return  NULL;
+    if (pdoc==NULL) {
+        DEBUG_ERROR("jbxwl::CreateDocFrmView(): ERROR: Document is NULL\n");
+        return NULL;
     }
-    pfrm->pTempl = pDocTempl;   
+
+    CExFrame* pfrm = (CExFrame*)pDocTempl->CreateNewFrame(pdoc, NULL);
+    if (pfrm==NULL) {
+        // フレームもビューも無いので，ドキュメントを直接削除する（MFC の OpenDocumentFile() と同じ扱い）
+        DEBUG_ERROR("jbxwl::CreateDocFrmView(): ERROR: Frame is NULL\n");
+        delete pdoc;
+        return NULL;
+    }
+
+    CExView* pviw = (CExView*)pdoc->GetView();
+    if (pviw==NULL) {
+        // フレームのウィンドウは DestroyWindow() で破棄する（PostNcDestroy() で自身を delete する）．
+        // ビューが無ければドキュメントは自動では削除されないので，ここで削除する．
+        DEBUG_ERROR("jbxwl::CreateDocFrmView(): ERROR: View is NULL\n");
+        BOOL hasview = (pdoc->GetFirstViewPosition()!=NULL);
+        pfrm->DestroyWindow();
+        if (!hasview) delete pdoc;
+        return NULL;
+    }
+
+    SetExLink(pdoc, pfrm, pviw, papp);
+    pfrm->pTempl = pDocTempl;
 
     return pfrm;
 }
@@ -98,13 +109,13 @@ int  jbxwl::ExecDocFrmView(CExFrame* pfrm, LPCTSTR fname)
 */
 int  jbxwl::ExecDocFrmView(CExFrame* pfrm, LPCTSTR fname)
 {
-    if (pfrm ==NULL) return 1;
+    if (pfrm==NULL || pfrm->pDoc==NULL || pfrm->pView==NULL) return MSG_DFV_FR_NULL;
     if (fname!=NULL) pfrm->pDoc->Title = get_file_name_t(fname);
 
     //
     BOOL rslt = InitialDocView(pfrm, fname);
     if (!rslt) {
-        int ret;
+        int ret = MSG_DFV_FAIL_VIEW;    // 以下のいずれにも当てはまらない場合
         // この場所でのメッセージ表示はしない．
         if      ( pfrm->doneErrorMessage)   ret = MSG_DFV_NOT_DISP;
         else if ( pfrm->cancelOperation)    ret = MSG_DFV_CANCEL;
@@ -112,7 +123,10 @@ int  jbxwl::ExecDocFrmView(CExFrame* pfrm, LPCTSTR fname)
         else if (!pfrm->pDoc->hasViewData)  ret = MSG_DFV_UNVISIBLE;
         else if (!pfrm->pView->hasViewData) ret = MSG_DFV_FAIL_VIEW;
 
-        delete pfrm;    // Debug構成でコンパイルすると，CDxSRenderViewで頂点数0の場合，ここでセグメンテーションエラーを起こす？ 
+        // ウィンドウは MFC のライフサイクルに従って破棄する．
+        // フレームとビューは PostNcDestroy() で自身を delete し，ドキュメントは最後のビューが外れた時に閉じられる．
+        // （以前の delete pfrm は生存中のウィンドウを直接削除しており，二重解放の原因になっていた）
+        pfrm->DestroyWindow();
         return ret;
     }
     pfrm->ShowWindow(SW_SHOW);
@@ -186,7 +200,7 @@ int  jbxwl::ExecTemplate(CMultiDocTemplate* ptemp, ExMSGraph<sWord>* pmsGraph, E
 */
 int  jbxwl::ExecTemplate(CMultiDocTemplate* ptemp, ExMSGraph<sWord>* pmsGraph, ExCmnHead* pcmnHead, CExFrame* prntFrm, int viewPoint)
 {
-    int   ret,  color = GRAPH_COLOR_MONO;
+    int   ret = MSG_DFV_FR_NULL,  color = GRAPH_COLOR_MONO;
     BOOL  hasReadData = FALSE;
     BOOL  hasViewData = FALSE;
     HWND  hWnd = NULL;
@@ -194,7 +208,7 @@ int  jbxwl::ExecTemplate(CMultiDocTemplate* ptemp, ExMSGraph<sWord>* pmsGraph, E
     CExDocument* prntDoc = NULL;
 
     if (prntFrm!=NULL) {
-        hWnd    = prntFrm->m_hWnd;
+        hWnd    = prntFrm->GetSafeHwnd();
         prntDoc = prntFrm->pDoc;
         color   = prntFrm->colorMode;
     }
@@ -206,31 +220,49 @@ int  jbxwl::ExecTemplate(CMultiDocTemplate* ptemp, ExMSGraph<sWord>* pmsGraph, E
         if (!pcmnHead->isNull()) hasViewData = TRUE;
     }
     
-    if (hasViewData) {
+    if (ptemp==NULL) {
+        ret = MSG_DFV_FR_NULL;
+    }
+
+    else if (hasViewData) {
         pfrm = CreateDocFrmView(ptemp, NULL);
-        pfrm->pDoc->hasReadData = TRUE;
-        pfrm->pDoc->hasViewData = TRUE;
-        pfrm->pDoc->cmnHead     = *pcmnHead;
-        pfrm->pDoc->colorMode   = color;
-        pfrm->pDoc->preTitle    = _T("");
-        pfrm->pDoc->Title       = prntFrm->pDoc->Title;
-        pfrm->pDoc->pstTitle    = prntFrm->pDoc->pstTitle;
-        if (prntDoc!=NULL) pfrm->pDoc->ctrlCntrst = prntDoc->ctrlCntrst;
-        pfrm->pView->vSBpos     = viewPoint;
-        ret = ExecDocFrmView(pfrm);
+        if (pfrm==NULL || pfrm->pDoc==NULL || pfrm->pView==NULL) {
+            ret = MSG_DFV_FR_NULL;
+        }
+        else {
+            pfrm->pDoc->hasReadData = TRUE;
+            pfrm->pDoc->hasViewData = TRUE;
+            pfrm->pDoc->cmnHead     = *pcmnHead;
+            pfrm->pDoc->colorMode   = color;
+            pfrm->pDoc->preTitle    = _T("");
+            if (prntDoc!=NULL) {
+                pfrm->pDoc->Title      = prntDoc->Title;
+                pfrm->pDoc->pstTitle   = prntDoc->pstTitle;
+                pfrm->pDoc->ctrlCntrst = prntDoc->ctrlCntrst;
+            }
+            pfrm->pView->vSBpos     = viewPoint;
+            ret = ExecDocFrmView(pfrm);
+        }
     }
 
     else if (hasReadData) {
         pfrm = CreateDocFrmView(ptemp, NULL);
-        pfrm->pDoc->hasReadData = TRUE;
-        pfrm->pDoc->msGraph     = *pmsGraph;
-        pfrm->pDoc->colorMode   = color;
-        pfrm->pDoc->preTitle    = _T("");
-        pfrm->pDoc->Title       = prntFrm->pDoc->Title;
-        pfrm->pDoc->pstTitle    = prntFrm->pDoc->pstTitle;
-        if (prntDoc!=NULL) pfrm->pDoc->ctrlCntrst = prntDoc->ctrlCntrst;
-        pfrm->pView->vSBpos     = viewPoint;
-        ret = ExecDocFrmView(pfrm);
+        if (pfrm==NULL || pfrm->pDoc==NULL || pfrm->pView==NULL) {
+            ret = MSG_DFV_FR_NULL;
+        }
+        else {
+            pfrm->pDoc->hasReadData = TRUE;
+            pfrm->pDoc->msGraph     = *pmsGraph;
+            pfrm->pDoc->colorMode   = color;
+            pfrm->pDoc->preTitle    = _T("");
+            if (prntDoc!=NULL) {
+                pfrm->pDoc->Title      = prntDoc->Title;
+                pfrm->pDoc->pstTitle   = prntDoc->pstTitle;
+                pfrm->pDoc->ctrlCntrst = prntDoc->ctrlCntrst;
+            }
+            pfrm->pView->vSBpos     = viewPoint;
+            ret = ExecDocFrmView(pfrm);
+        }
     }   
 
     else {
@@ -240,10 +272,15 @@ int  jbxwl::ExecTemplate(CMultiDocTemplate* ptemp, ExMSGraph<sWord>* pmsGraph, E
         if (fname.IsEmpty()) return -1;
 
         pfrm = CreateDocFrmView(ptemp, NULL);
-        pfrm->pDoc->multiSliceData = TRUE;
-        pfrm->pDoc->colorMode = color;
-        if (prntDoc!=NULL) pfrm->pDoc->ctrlCntrst = prntDoc->ctrlCntrst;
-        ret = ExecDocFrmView(pfrm, fname);
+        if (pfrm==NULL || pfrm->pDoc==NULL) {
+            ret = MSG_DFV_FR_NULL;
+        }
+        else {
+            pfrm->pDoc->multiSliceData = TRUE;
+            pfrm->pDoc->colorMode = color;
+            if (prntDoc!=NULL) pfrm->pDoc->ctrlCntrst = prntDoc->ctrlCntrst;
+            ret = ExecDocFrmView(pfrm, fname);
+        }
     } 
 
     ExecDocFrmViewError(hWnd, ret);
@@ -260,17 +297,17 @@ CString  jbxwl::EasyGetOpenFileName(LPCTSTR title, HWND hWnd) : マルチバイ�
 
 @param title : ダイアログのタイトル．
 @param hWnd  : ウィンドウハンドル
-@retval CString : ファイルへのパス
+@retval CString : ファイルへのパス．キャンセルまたは失敗時は空文字列．
 */
 
 #ifdef _UNICODE
 CString  jbxwl::EasyGetOpenFileName(LPCWSTR title, HWND hWnd)
 {
-    WCHAR fn[LPATH];
+    WCHAR fn[MAX_PATH];
 #else
 CString  jbxwl::EasyGetOpenFileName(LPCTSTR title, HWND hWnd)
 {
-    TCHAR fn[LPATH];
+    TCHAR fn[MAX_PATH];
 #endif
     OPENFILENAME ofn;
 
@@ -284,7 +321,8 @@ CString  jbxwl::EasyGetOpenFileName(LPCTSTR title, HWND hWnd)
     ofn.nMaxFile = sizeof(fn) / sizeof(fn[0]);
     if (title != NULL) ofn.lpstrTitle = title;
 
-    GetOpenFileName(&ofn);
+    // キャンセルまたは失敗（バッファ不足時は fn の先頭に必要サイズが入る）の場合は空文字列を返す
+    if (!GetOpenFileName(&ofn)) return _T("");
     return fn;
 
     /*
@@ -307,16 +345,16 @@ CString  jbxwl::EasyGetSaveFileName(LPCTSTR title, LPCTSTR extnt, HWND hWnd) : �
 @param title : ダイアログのタイトル．
 @param extnt : 保存用ファイルの拡張子
 @param hWnd  : ウィンドウハンドル
-@retval CString : ファイルへのパス
+@retval CString : ファイルへのパス．キャンセルまたは失敗時は空文字列．
 */
 #ifdef _UNICODE
 CString  jbxwl::EasyGetSaveFileName(LPCWSTR title, LPCWSTR extnt, HWND hWnd)
 {
-    WCHAR fn[LPATH];
+    WCHAR fn[MAX_PATH];
 #else    
 CString  jbxwl::EasyGetSaveFileName(LPCTSTR title, LPCTSTR extnt, HWND hWnd)
 {
-    TCHAR fn[LPATH];
+    TCHAR fn[MAX_PATH];
 #endif
     OPENFILENAME  ofn;
 
@@ -327,12 +365,12 @@ CString  jbxwl::EasyGetSaveFileName(LPCTSTR title, LPCTSTR extnt, HWND hWnd)
     ofn.hwndOwner = hWnd;
     ofn.Flags = 0;
     ofn.lpstrFile = fn;
-    //ofn.nMaxFile = LPATH;
     ofn.nMaxFile = sizeof(fn) / sizeof(fn[0]);
     ofn.lpstrDefExt = extnt;
     if (title != NULL) ofn.lpstrTitle = title;
 
-    GetSaveFileName(&ofn);
+    // キャンセルまたは失敗（バッファ不足時は fn の先頭に必要サイズが入る）の場合は空文字列を返す
+    if (!GetSaveFileName(&ofn)) return _T("");
     return fn;
 }
 
@@ -342,23 +380,23 @@ CString  jbxwl::EasyGetSaveFolderName(LPCTSTR folder, LPCTSTR title, HWND hWnd)
 
 保存用フォルダ名を得るためのダイアログを表示する．
 
-@bug おそらく UNICODEでは動かない？
+@retval 選択されたフォルダのパス．キャンセルまたは失敗時は空文字列．
 */
 #ifdef _UNICODE
 CString  jbxwl::EasyGetSaveFolderName(LPCWSTR folder, LPCWSTR title, HWND hWnd)
 {
-    WCHAR fldr[LPATH];
+    WCHAR fldr[MAX_PATH];     // SHGetPathFromIDList() は MAX_PATH 文字の領域を前提とする
 #else
 CString  jbxwl::EasyGetSaveFolderName(LPCTSTR folder, LPCTSTR title, HWND hWnd)
 {
-    TCHAR fldr[LPATH];
+    TCHAR fldr[MAX_PATH];
 #endif
     BROWSEINFO   bri;
     LPITEMIDLIST pilst;
 
     CString  str = _T(""); 
 
-    bzero(fldr, LPATH);
+    bzero(fldr, sizeof(fldr));
     bzero(&bri, sizeof(bri));
 
     bri.hwndOwner = hWnd;
@@ -370,8 +408,7 @@ CString  jbxwl::EasyGetSaveFolderName(LPCTSTR folder, LPCTSTR title, HWND hWnd)
 
     pilst = SHBrowseForFolder(&bri);
     if (pilst!=NULL) {
-        SHGetPathFromIDList(pilst, fldr);
-        str = fldr;
+        if (SHGetPathFromIDList(pilst, fldr)) str = fldr;
         CoTaskMemFree(pilst);
     }
 

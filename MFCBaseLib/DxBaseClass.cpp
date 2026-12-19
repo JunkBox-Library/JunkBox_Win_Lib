@@ -113,15 +113,18 @@ POINT  CDxBaseView::GetWindowDisplaySize(POINT pt)
 {
     D3DDISPLAYMODE disp;
 
-    lpD3D->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &disp);    // ルートウィンドウのサイズ
-    int scrSize = Min(disp.Width, disp.Height)*2/3;
+    if (lpD3D==NULL) return pt;
+    HRESULT hr = lpD3D->GetAdapterDisplayMode(D3DADAPTER_DEFAULT, &disp);    // ルートウィンドウのサイズ
+    if (FAILED(hr)) return pt;
+    int scrSize = (int)(Min(disp.Width, disp.Height)*2/3);
+    if (scrSize<=0) return pt;
 
     int sz = Max(pt.x, pt.y);
-    if (sz<=0) return pt; 
-    
+    if (sz<=0) return pt;
+
     double rs = 1.0;
     if (sz>scrSize) {
-        rs   = scrSize/sz;
+        rs   = (double)scrSize/sz;      // 整数除算では常に 0 になっていた
         pt.x = (int)(pt.x*rs);
         pt.y = (int)(pt.y*rs);
     }
