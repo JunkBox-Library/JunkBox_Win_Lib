@@ -76,6 +76,17 @@ Buffer  jbxwl::ts2Buffer(LPCTSTR str, int size)
 }
 
 
+/**
+CString  jbxwl::mbs2ts(char* str)
+
+マルチバイト文字列（CRT の現在のロケール）を CString に変換する．
+
+変換結果は CString 自身のバッファに直接書き込む（スタック上に大きな一時バッファを置かない）．
+変換後の文字数（終端を除く）は元のバイト数以下なので，(バイト数 + 1) 文字の領域で足りる．
+
+@param  str  変換するマルチバイト文字列．
+@retval 変換された文字列．str が NULL，空，長すぎる（INT_MAX 以上），または変換に失敗した場合は空文字列．
+*/
 CString  jbxwl::mbs2ts(char* str)
 {
     CString buf = _T("");
@@ -83,29 +94,14 @@ CString  jbxwl::mbs2ts(char* str)
 
 #ifdef _UNICODE
     //setlocale(LC_ALL, ".UTF8");
-    TCHAR  tchar[SBUFSZ];
-    size_t len = 0;
     size_t size = strlen(str);
-    int err = -1;
+    if (size==0 || size>=(size_t)INT_MAX) return buf;
 
-    if (size + 1 > SBUFSZ) {
-        TCHAR tchar_recv[RECVBUFSZ];
-        if (size + 1 > RECVBUFSZ) {
-            size_t ptchar_sz = (size + 1) * sizeof(TCHAR);
-            TCHAR* ptchar = (TCHAR*)malloc(ptchar_sz);
-            err = mbstowcs_s(&len, ptchar, ptchar_sz, str, size);
-            if (err == 0) buf = ptchar;
-            ::free(ptchar);
-        }
-        else {
-            err = mbstowcs_s(&len, tchar_recv, RECVBUFSZ, str, size);
-            if (err == 0) buf = tchar_recv;
-        }
-    }
-    else {
-        err = mbstowcs_s(&len, tchar, SBUFSZ, str, size);
-        if (err == 0) buf = tchar;
-    }
+    size_t  len = 0;
+    LPTSTR  ptchar = buf.GetBuffer((int)size + 1);              // 終端を含む文字数
+    errno_t err = mbstowcs_s(&len, ptchar, size + 1, str, size); // 第3引数は文字数
+    if (err!=0) ptchar[0] = _T('\0');
+    buf.ReleaseBuffer(err==0 ? -1 : 0);
 #else
     buf = (LPTSTR)str;
 #endif
@@ -193,22 +189,66 @@ Buffer  jbxwl::utf8_to_sjis_byStr(CString str)
 }
 
 
+/*
+static Buffer  _convert_codepage(void* ptr, size_t len, UINT from_cp, UINT to_cp)
+
+from_cp の文字列 ptr（len バイト，NUL 終端は不要）を Unicode 経由で to_cp に変換する．
+
+@retval 変換結果．buf は NUL 終端される．vldsz は終端 NUL を含まない有効バイト数．
+@retval 入力が NULL/空/長すぎる場合，または変換・確保に失敗した場合は buf==NULL の Buffer（init_Buffer()）．
+*/
+static Buffer  _convert_codepage(void* ptr, size_t len, UINT from_cp, UINT to_cp)
+{
+    Buffer buf = init_Buffer();
+    if (ptr==NULL || len==0 || len>=(size_t)INT_MAX) return buf;
+
+    // from_cp -> Unicode
+    int len_unic = MultiByteToWideChar(from_cp, 0, (LPCCH)ptr, (int)len, NULL, 0);
+    if (len_unic<=0) return buf;
+
+    wchar_t* buf_unic = new (std::nothrow) wchar_t[len_unic];
+    if (buf_unic==NULL) return buf;
+
+    int ret = MultiByteToWideChar(from_cp, 0, (LPCCH)ptr, (int)len, buf_unic, len_unic);
+    if (ret!=len_unic) {
+        delete[] buf_unic;
+        return buf;
+    }
+
+    // Unicode -> to_cp
+    int len_dst = WideCharToMultiByte(to_cp, 0, buf_unic, len_unic, NULL, 0, NULL, NULL);
+    if (len_dst>0 && len_dst<INT_MAX) {
+        buf = make_Buffer(len_dst);         // len_dst+1 バイトをゼロ初期化して確保する（終端領域）
+        if (buf.buf!=NULL) {
+            ret = WideCharToMultiByte(to_cp, 0, buf_unic, len_unic, (LPSTR)buf.buf, len_dst, NULL, NULL);
+            if (ret==len_dst) {
+                buf.buf[len_dst] = '\0';
+                buf.vldsz = len_dst;
+            }
+            else {
+                free_Buffer(&buf);
+                buf = init_Buffer();
+            }
+        }
+        else buf = init_Buffer();
+    }
+
+    delete[] buf_unic;
+    return buf;
+}
+
+
+/**
+Buffer  jbxwl::utf8_to_sjis(void* ptr, size_t len)
+
+UTF-8 の文字列 ptr（len バイト）を CP_THREAD_ACP（日本語環境では Shift-JIS）に変換する．
+
+@attention v1.5.3 より後の版では vldsz は終端 NUL を含まない有効バイト数（以前は終端を含む値，ただし実質不定）．
+@retval 変換結果．失敗時は buf==NULL．
+*/
 Buffer  jbxwl::utf8_to_sjis(void* ptr, size_t len)
 {
-    // utf-8 -> unicode
-    int len_unic = MultiByteToWideChar(CP_UTF8, 0, (LPCCH)ptr, (int)len, NULL, 0);
-    wchar_t* buf_unic = new wchar_t[len_unic];
-    MultiByteToWideChar(CP_UTF8, 0, (LPCCH)ptr, (int)len + 1, buf_unic, len_unic);
-
-    // unicode -> sjis
-    int len_sjis = WideCharToMultiByte(CP_THREAD_ACP, 0, buf_unic, -1, NULL, 0, NULL, NULL);
-    Buffer buf_sjis = make_Buffer(len_sjis);
-    WideCharToMultiByte(CP_THREAD_ACP, 0, buf_unic, len_unic, (LPSTR)buf_sjis.buf, len_sjis, NULL, NULL);
-
-    delete buf_unic;
-
-    buf_sjis.vldsz = len_sjis;
-    return buf_sjis;
+    return _convert_codepage(ptr, len, CP_UTF8, CP_THREAD_ACP);
 }
 
 
@@ -224,22 +264,17 @@ Buffer  jbxwl::sjis_to_utf8_byStr(CString str)
 }
 
 
+/**
+Buffer  jbxwl::sjis_to_utf8(void* ptr, size_t len)
+
+CP_THREAD_ACP（日本語環境では Shift-JIS）の文字列 ptr（len バイト）を UTF-8 に変換する．
+
+@attention v1.5.3 より後の版では vldsz は終端 NUL を含まない有効バイト数（以前は終端を含む値，ただし実質不定）．
+@retval 変換結果．失敗時は buf==NULL．
+*/
 Buffer  jbxwl::sjis_to_utf8(void* ptr, size_t len)
 {
-    // sjis -> unicode
-    int len_unic = MultiByteToWideChar(CP_THREAD_ACP, 0, (LPCCH)ptr, (int)len, NULL, 0);
-    wchar_t* buf_unic = new wchar_t[len_unic];
-    MultiByteToWideChar(CP_THREAD_ACP, 0, (LPCCH)ptr, (int)len + 1, buf_unic, len_unic);
-
-    // unicode -> utf-8
-    int len_utf8 = WideCharToMultiByte(CP_UTF8, 0, buf_unic, -1, NULL, 0, NULL, NULL);
-    Buffer buf_utf8 = make_Buffer(len_utf8);
-    WideCharToMultiByte(CP_UTF8, 0, buf_unic, len_unic, (LPSTR)buf_utf8.buf, len_utf8, NULL, NULL);
-
-    delete buf_unic;
-
-    buf_utf8.vldsz = len_utf8;
-    return buf_utf8;
+    return _convert_codepage(ptr, len, CP_THREAD_ACP, CP_UTF8);
 }
 
 
@@ -247,11 +282,24 @@ Buffer  jbxwl::sjis_to_utf8(void* ptr, size_t len)
 /////////////////////////////////////////////////////////////////
 // File
 
-unsigned long int  jbxwl::file_size_t(LPCTSTR fn)                                             
-{                                     
-    struct _stat stbuf;                                                                                                    
-    _tstat(fn, &stbuf);
-    return stbuf.st_size;
+/**
+unsigned long int  jbxwl::file_size_t(LPCTSTR fn)
+
+ファイルのサイズを返す．内部では 64ビットでサイズを取得する．
+
+@retval 0以上  ファイルのサイズ（バイト）．
+@retval 0      fn が NULL，ファイル情報の取得に失敗，またはサイズが unsigned long で表現できない（4GiB 以上）．
+               サイズ 0 のファイルと区別する必要がある場合は file_exist_t() 等を併用すること．
+*/
+unsigned long int  jbxwl::file_size_t(LPCTSTR fn)
+{
+    if (fn==NULL) return 0;
+
+    struct _stat64 stbuf;
+    if (_tstat64(fn, &stbuf)!=0) return 0;
+    if (stbuf.st_size<0 || (unsigned __int64)stbuf.st_size>(unsigned __int64)ULONG_MAX) return 0;
+
+    return (unsigned long int)stbuf.st_size;
 }
 
 
@@ -335,62 +383,128 @@ CString jbxwl::cut_file_extension_t(LPCTSTR str)
 
 
 
+/*
+static BOOL  _has_trailing_separator(LPCTSTR str)
+
+文字列の最後の「文字」がパス区切り（\ または /）かどうかを文字単位で判定する．
+MBCS ビルドでは _tcsdec (_mbsdec) で 1文字戻るので，Shift-JIS の 2バイト目の 0x5C を区切りと誤認しない．
+Unicode ビルドではワイド文字で判定するので誤認は起きない．
+*/
+static BOOL  _has_trailing_separator(LPCTSTR str)
+{
+    if (str==NULL || str[0]==_T('\0')) return FALSE;
+
+    LPCTSTR end  = str + _tcslen(str);
+    LPCTSTR last = _tcsdec(str, end);
+    if (last==NULL) return FALSE;
+
+    // MBCS の 2バイト文字の場合，last は先行バイトを指し last+1!=end となる
+    return (last+1==end && (*last==_T('\\') || *last==_T('/')));
+}
+
+
+/**
+tList*  jbxwl::get_dir_files_t(LPCTSTR dirn)
+
+ディレクトリ dirn 直下のエントリ（ファイル，ディレクトリ，再解析ポイント自身）のパスを列挙する．
+"." と ".." は含まない．dirn の末尾に区切り文字があってもなくてもよい．
+
+@param  dirn  ディレクトリ名．
+@return パスを lp->ldat.val に格納したリスト（マルチバイト文字列）．要 del_all_tList()．
+@retval NULL  dirn が NULL/空，ディレクトリが存在しない/空，またはメモリ確保に失敗した．
+*/
 tList*  jbxwl::get_dir_files_t(LPCTSTR dirn)
 {
+    if (dirn==NULL || dirn[0]==_T('\0')) return NULL;
+
     tList* lp = NULL;
     tList* ln = NULL;
 
+    CString base = dirn;
+    if (!_has_trailing_separator(dirn)) base += _T("\\");
+    CString pattern = base + _T("*");
+
     WIN32_FIND_DATA  FindFileData;
-    HANDLE hFind;
-    CString dirstr = dirn;
+    HANDLE hFind = FindFirstFile((LPCTSTR)pattern, &FindFileData);
+    if (hFind==INVALID_HANDLE_VALUE) return NULL;
 
-    if (dirstr.Right(1)!="\\") dirstr += _T("\\*"); 
-    hFind = FindFirstFile((LPCTSTR)dirstr, &FindFileData);
-    if (hFind!=INVALID_HANDLE_VALUE) {
-        Buffer tmp; 
-        do {
-            char* fn = ts2mbs(FindFileData.cFileName);
-            if (strcmp(".", fn) && strcmp("..", fn)) { 
-                tmp = ts2Buffer(dirn);
-                if (tmp.buf[tmp.vldsz-1]!='\\') cat_s2Buffer("\\", &tmp);
-                cat_ts2Buffer(FindFileData.cFileName, &tmp);
-                ln = add_tList_node_str(ln, NULL, tmp.buf);
-                if (lp==NULL) lp = ln;
-                free_Buffer(&tmp);
+    do {
+        if (_tcscmp(FindFileData.cFileName, _T(".")) && _tcscmp(FindFileData.cFileName, _T(".."))) {
+            CString path  = base + FindFileData.cFileName;
+            char*   mbstr = ts2mbs((LPCTSTR)path);
+            tList*  lt    = NULL;
+            if (mbstr!=NULL) {
+                lt = add_tList_node_str(ln, NULL, mbstr);
+                ::free(mbstr);
             }
-            ::free(fn);
-        } while (FindNextFile(hFind, &FindFileData));
+            if (lt==NULL) {             // 変換またはメモリ確保の失敗
+                del_all_tList(&lp);
+                lp = NULL;
+                break;
+            }
+            ln = lt;
+            if (lp==NULL) lp = ln;
+        }
+    } while (FindNextFile(hFind, &FindFileData));
 
-        FindClose(hFind);
-    }
+    FindClose(hFind);
     return lp;
 }
 
 
+/**
+tList*  jbxwl::get_dir_files_rcsv_t(LPCTSTR dirn)
+
+ディレクトリ dirn 以下のエントリのパスを再帰的に列挙する．
+
+再帰するのはディレクトリだけで，再解析ポイント（ジャンクション，シンボリックリンク等）のディレクトリは
+リンク自身を列挙するが，リンク先は再帰検索しない（循環による無限再帰を防ぐため）．
+
+@param  dirn  ディレクトリ名．
+@return パスを lp->ldat.val に格納したリスト．要 del_all_tList()．
+@retval NULL  エントリが無い，またはエラー．
+*/
 tList*  jbxwl::get_dir_files_rcsv_t(LPCTSTR dirn)
 {
     tList* lp = get_dir_files_t(dirn);
     if (lp==NULL) return NULL;
 
-    tList* lt = dup_tList(lp);
+    tList* last = lp;
+    while (last->next!=NULL) last = last->next;     // 再帰前のリスト末尾．これより後（子の結果）は走査しない
+
+    tList* lt = lp;
     while (lt!=NULL) {
-        tList* lc = get_dir_files_rcsv_t(mbs2ts((char*)lt->ldat.val.buf));
-        if (lc!=NULL) add_tList_end(lp, lc);
-        lt = lt->next;
+        tList* next = (lt==last) ? NULL : lt->next;
+
+        CString path = mbs2ts((char*)lt->ldat.val.buf);
+        DWORD   attr = GetFileAttributes((LPCTSTR)path);
+        if (attr!=INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) && !(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            tList* lc = get_dir_files_rcsv_t((LPCTSTR)path);
+            if (lc!=NULL) add_tList_end(lp, lc);
+        }
+        lt = next;
     }
-    del_tList(&lt);
 
     return lp;
 }
 
 
+/**
+tList*  jbxwl::read_index_tList_file_t(LPCTSTR fn, char cc)
+
+read_index_tList_file() の TCHAR 版．
+
+@retval NULL  fn が NULL または空文字列，ファイル名の変換に失敗，または読み込みに失敗した．
+*/
 tList*  jbxwl::read_index_tList_file_t(LPCTSTR fn, char cc)
 {
-    char* pathstr = NULL;
-    if (fn!=_T("")) pathstr = ts2mbs(fn);
-    
+    if (fn==NULL || fn[0]==_T('\0')) return NULL;
+
+    char* pathstr = ts2mbs(fn);
+    if (pathstr==NULL) return NULL;
+
     tList* lt = read_index_tList_file(pathstr, cc);
-    freeNull(pathstr);
+    ::free(pathstr);
 
     return lt;
 }
@@ -464,8 +578,9 @@ CString  jbxwl::GetCurrentUserHomeFolder(void)
     TCHAR   dirn[LMESG];
     CString ret = _T("");
 
-    OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token);
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return ret;
     BOOL rslt = GetUserProfileDirectory(token, dirn, &size);
+    CloseHandle(token);
 
     if (rslt && size<=LMESG) ret = dirn;
     return ret;
@@ -592,30 +707,45 @@ void  jbxwl::SaveToClipboard_byStr(CString data)
 }
 
 
+/**
+void  jbxwl::SaveToClipboard(void* ptr, size_t len)
+
+len バイトのデータ ptr を CF_TEXT としてクリップボードに設定する．終端 NUL は自動的に付加する．
+
+クリップボードの所有者には，アプリケーションのメインウィンドウ（AfxGetMainWnd()）を使用する．
+有効な所有者ウィンドウが無い場合は，既存のクリップボードを変更せずに何もしない
+（OpenClipboard(NULL) の後に EmptyClipboard() を呼ぶと所有者が NULL になり，SetClipboardData() が失敗するため）．
+*/
 void  jbxwl::SaveToClipboard(void* ptr, size_t len)
 {
-    if (ptr == NULL) return;
+    if (ptr==NULL || len>=(size_t)-1) return;      // len+1 のオーバーフロー防止
 
-    HGLOBAL hMem = ::GlobalAlloc(GHND, len);
+    // 所有者ウィンドウ
+    HWND  hWnd = NULL;
+    CWnd* wnd  = AfxGetMainWnd();
+    if (wnd!=NULL) hWnd = wnd->GetSafeHwnd();
+    if (hWnd==NULL || !::IsWindow(hWnd)) return;
+
+    HGLOBAL hMem = ::GlobalAlloc(GHND, len + 1);    // GHND はゼロ初期化．末尾 1バイトが終端 NUL
+    if (hMem==NULL) return;
+
     char* pszptr = (char*)::GlobalLock(hMem);
-
+    if (pszptr==NULL) {
+        ::GlobalFree(hMem);
+        return;
+    }
     memcpy(pszptr, ptr, len);
-    //lstrcpy(pszptr, data);
-
+    pszptr[len] = '\0';
     ::GlobalUnlock(hMem);
 
-    if (!OpenClipboard(NULL)) {
+    if (!::OpenClipboard(hWnd)) {
         ::GlobalFree(hMem);
         return;
     }
-    if (!EmptyClipboard()) {
-        ::GlobalFree(hMem);
-        return;
+    if (!::EmptyClipboard() || ::SetClipboardData(CF_TEXT, hMem)==NULL) {
+        ::GlobalFree(hMem);                         // 所有権は OS に移っていない
     }
-    if (SetClipboardData(CF_TEXT, hMem) == NULL) {
-        ::GlobalFree(hMem);
-    }
-    CloseClipboard();
+    ::CloseClipboard();
 
     return;
 }
@@ -815,16 +945,25 @@ unsigned short jbxwl::GetMsecondsLapTimer(unsigned short pm, unsigned short* nt)
 ////////////////////////////////////////////////////////////////////////////////////////
 //  Process/Thread
 
+/**
+void  jbxwl::WinSystem(char* command, DWORD flag, BOOL wait)
+
+command を新しいプロセスとして起動する．wait が TRUE ならプロセスの終了を待つ．
+プロセスの起動に失敗した場合は何もしない．
+*/
 void  jbxwl::WinSystem(char* command, DWORD flag, BOOL wait)
 {
+    if (command==NULL) return;
+
     STARTUPINFOA sinfo;
     PROCESS_INFORMATION pinfo;
-    
-    memset(&sinfo, 0, sizeof(STARTUPINFO));
-    sinfo.cb = sizeof(STARTUPINFO); 
+
+    memset(&sinfo, 0, sizeof(sinfo));
+    memset(&pinfo, 0, sizeof(pinfo));
+    sinfo.cb = sizeof(sinfo);
     //sinfo.wShowWindow = SW_HIDE;
-                    
-    CreateProcessA(NULL, (LPSTR)command, NULL, NULL, FALSE, flag, NULL, NULL, (LPSTARTUPINFOA)&sinfo, &pinfo);
+
+    if (!CreateProcessA(NULL, (LPSTR)command, NULL, NULL, FALSE, flag, NULL, NULL, &sinfo, &pinfo)) return;
 
     CloseHandle(pinfo.hThread);
     if (wait) WaitForSingleObject(pinfo.hProcess, INFINITE);
