@@ -29,6 +29,22 @@ Original Sample is KinectAudioStream.h (Kinect Developer Toolkit)
 namespace jbxwl {
 
 
+struct WinAudioCaptureContext;        // キャプチャスレッドと読み出し側が共有する資源（WinAudioStream.cpp で定義）
+
+
+/**
+class CWinAudioStream
+
+メディアオブジェクト (DMO) からのキャプチャと waveOut による出力を行うストリーム．
+
+キャプチャスレッドと読み出し (Read) が使う資源（バッファ，イベント，メディアオブジェクトの参照）は
+参照カウント付きのキャプチャコンテキストにまとめ，このオブジェクトとキャプチャスレッドがそれぞれ参照を持つ．
+キャプチャスレッドはこのオブジェクト自体には触れない．stopCapture() でスレッドの終了を確認できない場合
+（待機の失敗やタイムアウト）は，このオブジェクト側の参照だけを手放し，コンテキストはスレッドが終了時に解放する．
+したがって，スレッドの終了を確認できないまま破棄しても，スレッドが解放済みの資源を参照することはない．
+
+破棄と，他のスレッドからの Read()/Write() などの呼び出しを同時に行ってはならない（呼び出し側で同期すること）．
+*/
 class CWinAudioStream : public IStream
 {
 public:
@@ -48,6 +64,7 @@ public:
 private:
     //
     void    freeOutputHeaders(void);
+    BOOL    IsCapturing(void);
 
 public:
     /////////////////////////////////////////////
@@ -77,7 +94,6 @@ public:
         else return E_NOINTERFACE;
     }
 
-public:
     /////////////////////////////////////////////
     // IStream methods
     //
@@ -96,28 +112,18 @@ public:
     STDMETHODIMP Clone(IStream**)      { return E_NOTIMPL;}
 
 private:
-    CRITICAL_SECTION    m_lock;
+    CRITICAL_SECTION    m_lock;         // m_ctx の受け渡しを保護する
 
     UINT                m_cRef;         // Number of references
     IMediaObject*       m_pMediaObj;
 
 private:    // Input
-    static const UINT   MaxReadBuffers = 20;
-
-    HANDLE              m_hStopEvent;   // 手動リセット．停止中（またはスレッドの異常終了後）はシグナル状態．破棄時までクローズしない
-    HANDLE              m_hDataReady;   // 自動リセット．破棄時までクローズしない
-
+    WinAudioCaptureContext* m_ctx;      // キャプチャ中（または停止後スレッド終了待ち）のコンテキスト
     CWinThread*         m_captureThread;
-
-    MediaBufferStack    m_bufferStack;
-    MediaBufferQueue    m_bufferQueue;
-
-    CWinMediaBuffer*    m_writeBuffer;
-    CWinMediaBuffer*    m_readBuffer;
-
-    ULONG               m_readBufferSize;
     ULONG               m_readBufferCount;
-    ULONG               m_readBufferIndex;
+
+    WinAudioCaptureContext* acquireContext(void);   // m_ctx の参照を 1つ増やして返す
+    BOOL    stopCaptureThread(void);    // stopCapture() の本体．スレッドの終了を確認できた（またはキャプチャしていない）場合 TRUE
 
 private:    // Output
     static const UINT   MaxOutputBuffers = 2*1024*1024; 
@@ -129,25 +135,6 @@ private:    // Output
     ULONG               m_outputBufferIndex;
 
     Buffer              m_streamData;
-
-private:
-    CWinMediaBuffer*    GetWriteBuffer(void);
-    void                Back2BufferStack(CWinMediaBuffer* pMediaBuf);
-    void                Back2BufferStackAll(void);
-
-    void                QueueCapturedData(BYTE* pData, UINT cbData);
-    void                QueueCapturedBuffer(CWinMediaBuffer* pMediaBuf);
-
-    void                ReadOneBuffer(BYTE** ppbData, ULONG* pcbData);
-
-    static UINT         CaptureThread(LPVOID pParam);
-    UINT                CaptureThread(void);
-
-    //
-    BOOL IsCapturing(void)
-    {
-        return (m_hStopEvent!=NULL) && (WaitForSingleObject(m_hStopEvent,0)!=WAIT_OBJECT_0);
-    }
 };
 
 

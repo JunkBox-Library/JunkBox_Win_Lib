@@ -15,6 +15,7 @@ Original Sample is KinectAudioStream.cpp (Kinect Developer Toolkit)
 #include  <strsafe.h>       // StringCch
 #include  <limits.h>        // INT_MAX
 #include  <uuids.h>         // FORMAT_WaveFormatEx
+#include  <new>             // std::nothrow
 
 
 #ifndef _USE_MATH_DEFINES
@@ -89,6 +90,313 @@ static WAVEFORMATEX*  _get_media_waveformat(IMediaObject* pObj)
 
 
 ////////////////////////////////////////////////////////////////////////////////////
+// キャプチャコンテキスト
+//
+// キャプチャスレッドと読み出し側 (Read) が共有する資源．参照カウントを持ち，
+// CWinAudioStream とキャプチャスレッドがそれぞれ 1つずつ参照する（Read() も実行中は参照する）．
+// 最後に参照を手放した側が解放する．キャプチャスレッドは CWinAudioStream 自体には触れない．
+
+static const UINT   _MaxReadBuffers  = 20;          // キャプチャ用バッファの数
+static const DWORD  _StopWaitMsec    = 10000;       // stopCapture() がスレッドの終了を待つ時間 (ms)
+
+
+struct jbxwl::WinAudioCaptureContext
+{
+    volatile LONG       ref;
+    CRITICAL_SECTION    lock;           // 以下のバッファ類を保護する
+    HANDLE              hStop;          // 手動リセット．停止中（またはスレッドの異常終了後）はシグナル状態
+    HANDLE              hDataReady;     // 自動リセット
+    IMediaObject*       media;          // AddRef 済み
+    ULONG               bufferSize;
+
+    MediaBufferStack    stack;          // 空きバッファ
+    MediaBufferQueue    queue;          // キャプチャ済み（未読）のバッファ
+    CWinMediaBuffer*    writeBuffer;    // スレッドが書き込み中のバッファ
+    CWinMediaBuffer*    readBuffer;     // 読み出し中のバッファ
+    ULONG               readIndex;
+};
+
+
+static void  _ctx_free(WinAudioCaptureContext* ctx)
+{
+    if (ctx==NULL) return;
+
+    while (!ctx->stack.empty()) { delete ctx->stack.top();   ctx->stack.pop();}
+    while (!ctx->queue.empty()) { delete ctx->queue.front(); ctx->queue.pop();}
+    if (ctx->writeBuffer!=NULL) delete ctx->writeBuffer;
+    if (ctx->readBuffer!=NULL)  delete ctx->readBuffer;
+
+    if (ctx->hStop!=NULL)      CloseHandle(ctx->hStop);
+    if (ctx->hDataReady!=NULL) CloseHandle(ctx->hDataReady);
+    if (ctx->media!=NULL)      ctx->media->Release();
+
+    DeleteCriticalSection(&ctx->lock);
+    delete ctx;
+}
+
+
+static void  _ctx_addref(WinAudioCaptureContext* ctx)
+{
+    if (ctx!=NULL) InterlockedIncrement(&ctx->ref);
+}
+
+
+static void  _ctx_release(WinAudioCaptureContext* ctx)
+{
+    if (ctx!=NULL && InterlockedDecrement(&ctx->ref)==0) _ctx_free(ctx);
+}
+
+
+/*
+コンテキストを作成する（参照カウント 1）．バッファを bufsz バイトで _MaxReadBuffers 個用意する．失敗した場合は NULL．
+*/
+static WinAudioCaptureContext*  _ctx_create(IMediaObject* media, ULONG bufsz)
+{
+    if (media==NULL || bufsz==0) return NULL;
+
+    WinAudioCaptureContext* ctx = new (std::nothrow) WinAudioCaptureContext;
+    if (ctx==NULL) return NULL;
+
+    ctx->ref         = 1;
+    ctx->hStop       = NULL;
+    ctx->hDataReady  = NULL;
+    ctx->media       = media;
+    ctx->bufferSize  = bufsz;
+    ctx->writeBuffer = NULL;
+    ctx->readBuffer  = NULL;
+    ctx->readIndex   = 0;
+    InitializeCriticalSection(&ctx->lock);
+    media->AddRef();
+
+    BOOL ok = TRUE;
+    ctx->hStop      = CreateEvent(NULL, TRUE,  FALSE, NULL);
+    ctx->hDataReady = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (ctx->hStop==NULL || ctx->hDataReady==NULL) ok = FALSE;
+
+    for (UINT i=0; ok && i<_MaxReadBuffers; i++) {
+        CWinMediaBuffer* pMediaBuf = new (std::nothrow) CWinMediaBuffer(bufsz);
+        if (pMediaBuf==NULL) { ok = FALSE; break;}
+        if (pMediaBuf->getBuffer()==NULL || pMediaBuf->getBuffer()->buf==NULL) {
+            delete pMediaBuf;
+            ok = FALSE;
+            break;
+        }
+        ctx->stack.push(pMediaBuf);
+    }
+
+    if (!ok) {
+        _ctx_free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+
+static void  _ctx_back_to_stack(WinAudioCaptureContext* ctx, CWinMediaBuffer* pMediaBuf)
+{
+    if (pMediaBuf==NULL) return;
+
+    EnterCriticalSection(&ctx->lock);
+    pMediaBuf->SetLength(0);
+    ctx->stack.push(pMediaBuf);
+    LeaveCriticalSection(&ctx->lock);
+}
+
+
+/*
+書き込み用のバッファを得る．空きバッファが無い場合は最も古い未読バッファを再利用する．
+*/
+static CWinMediaBuffer*  _ctx_get_write_buffer(WinAudioCaptureContext* ctx)
+{
+    CWinMediaBuffer* pMediaBuf = NULL;
+
+    EnterCriticalSection(&ctx->lock);
+    if (!ctx->stack.empty()) {
+        pMediaBuf = ctx->stack.top();
+        ctx->stack.pop();
+    }
+    else if (!ctx->queue.empty()) {
+        pMediaBuf = ctx->queue.front();
+        ctx->queue.pop();
+    }
+    if (pMediaBuf!=NULL) pMediaBuf->SetLength(0);
+    LeaveCriticalSection(&ctx->lock);
+
+    return pMediaBuf;
+}
+
+
+static void  _ctx_queue_captured_buffer(WinAudioCaptureContext* ctx, CWinMediaBuffer* pMediaBuf)
+{
+    EnterCriticalSection(&ctx->lock);
+    ctx->queue.push(pMediaBuf);
+    SetEvent(ctx->hDataReady);
+    LeaveCriticalSection(&ctx->lock);
+}
+
+
+/*
+キャプチャしたデータを書き込み用バッファに追記する．バッファが一杯になったらキューに入れ，次のバッファに続きを書く．
+空きバッファが無い場合は，_ctx_get_write_buffer() の規則（最も古い未読バッファの再利用）に従う．
+キャプチャスレッドだけが呼び出す（writeBuffer はスレッド専用）．
+*/
+static void  _ctx_queue_captured_data(WinAudioCaptureContext* ctx, BYTE* pData, UINT cbData)
+{
+    if (pData==NULL || cbData==0) return;
+
+    while (cbData>0) {
+        if (ctx->writeBuffer==NULL) ctx->writeBuffer = _ctx_get_write_buffer(ctx);
+        if (ctx->writeBuffer==NULL) return;                 // 空きバッファが無い．残りは破棄する
+
+        BYTE* pWriteData  = NULL;
+        DWORD cbWriteData = 0;
+        DWORD cbMaxLength = 0;
+
+        ctx->writeBuffer->GetBufferAndLength(&pWriteData, &cbWriteData);
+        ctx->writeBuffer->GetMaxLength(&cbMaxLength);
+        if (pWriteData==NULL || cbMaxLength==0) return;
+        if (cbWriteData>cbMaxLength) cbWriteData = cbMaxLength;
+
+        DWORD space = cbMaxLength - cbWriteData;            // 加算によるオーバーフローを避ける
+        if (space==0) {
+            _ctx_queue_captured_buffer(ctx, ctx->writeBuffer);
+            ctx->writeBuffer = NULL;
+            continue;
+        }
+
+        DWORD cbCopy = (cbData<space) ? cbData : space;
+        memcpy(pWriteData + cbWriteData, pData, cbCopy);
+        ctx->writeBuffer->SetLength(cbWriteData + cbCopy);
+        pData  += cbCopy;
+        cbData -= cbCopy;
+
+        if (cbWriteData + cbCopy==cbMaxLength) {
+            _ctx_queue_captured_buffer(ctx, ctx->writeBuffer);
+            ctx->writeBuffer = NULL;
+        }
+    }
+}
+
+
+/*
+未読のデータを *ppbData に最大 *pcbData バイト読み出す．
+@return 読み出し中のバッファが無くなった（次のデータを待つ必要がある）場合 TRUE．
+*/
+static BOOL  _ctx_read_one_buffer(WinAudioCaptureContext* ctx, BYTE** ppbData, ULONG* pcbData)
+{
+    EnterCriticalSection(&ctx->lock);
+
+    if (ctx->readBuffer==NULL && !ctx->queue.empty()) {
+        ctx->readBuffer = ctx->queue.front();
+        ctx->queue.pop();
+        ctx->readIndex  = 0;
+    }
+
+    if (ctx->readBuffer!=NULL) {
+        BYTE* pData = NULL;
+        DWORD dwDataLength = 0;
+        ctx->readBuffer->GetBufferAndLength(&pData, &dwDataLength);
+
+        ULONG cbToCopy = 0;
+        if (pData!=NULL && dwDataLength>ctx->readIndex) cbToCopy = min(dwDataLength-ctx->readIndex, *pcbData);
+        if (cbToCopy>0) memcpy(*ppbData, pData+ctx->readIndex, cbToCopy);
+        *ppbData = (*ppbData) + cbToCopy;
+        *pcbData = (*pcbData) - cbToCopy;
+        ctx->readIndex += cbToCopy;
+
+        if (pData==NULL || ctx->readIndex>=dwDataLength) {
+            _ctx_back_to_stack(ctx, ctx->readBuffer);
+            ctx->readBuffer = NULL;
+            ctx->readIndex  = 0;
+
+            if (!ctx->queue.empty()) {
+                ctx->readBuffer = ctx->queue.front();
+                ctx->queue.pop();
+            }
+        }
+    }
+    BOOL empty = (ctx->readBuffer==NULL);
+
+    LeaveCriticalSection(&ctx->lock);
+    return empty;
+}
+
+
+/*
+キャプチャスレッド．引数はキャプチャコンテキスト（スレッド用の参照を 1つ持った状態で渡す）．
+終了時に停止状態にして Read() の待機を解放し，書き込み中のバッファを戻してから参照を手放す．
+*/
+static UINT  _capture_thread(LPVOID pParam)
+{
+    WinAudioCaptureContext* ctx = (WinAudioCaptureContext*)pParam;
+    if (ctx==NULL) return FALSE;
+
+    HANDLE  mmHandle = NULL;
+    DWORD   mmTaskIndex = 0;
+    HRESULT hr = S_OK;
+    {
+        BYTE* pbOutputBuffer = NULL;
+        CWinMediaBuffer outputBuffer(ctx->bufferSize);
+
+        DMO_OUTPUT_DATA_BUFFER OutputBufferStruct = {0};
+        OutputBufferStruct.pBuffer = (IMediaBuffer*)&outputBuffer;
+
+        DWORD dwStatus   = 0;
+        ULONG cbProduced = 0;
+        bool  bContinue  = (outputBuffer.getBuffer()!=NULL && outputBuffer.getBuffer()->buf!=NULL);
+
+        mmHandle = AvSetMmThreadCharacteristics(_T("Audio"), &mmTaskIndex);
+
+        while (bContinue) {
+            if (WaitForSingleObject(ctx->hStop, 0)==WAIT_OBJECT_0) break;
+
+            do {
+                outputBuffer.clear();
+                OutputBufferStruct.dwStatus = 0;
+
+                hr = ctx->media->ProcessOutput(0, 1, &OutputBufferStruct, &dwStatus);
+                if (FAILED(hr)) {
+                    bContinue = false;
+                    break;
+                }
+                else if (hr==S_FALSE) {
+                    cbProduced = 0;
+                }
+                else {
+                    outputBuffer.GetBufferAndLength(&pbOutputBuffer, &cbProduced);
+                }
+
+                // Queue にデータを保存
+                if (cbProduced>0) _ctx_queue_captured_data(ctx, pbOutputBuffer, cbProduced);
+
+            } while (OutputBufferStruct.dwStatus & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE);
+
+            Sleep(10);
+        }
+    }
+
+    // 異常終了の場合も停止状態にして，Read() で待機しているスレッドを解放する
+    SetEvent(ctx->hStop);
+    SetEvent(ctx->hDataReady);
+    if (mmHandle!=NULL) AvRevertMmThreadCharacteristics(mmHandle);
+
+    // 書き込み途中のバッファを回収する
+    EnterCriticalSection(&ctx->lock);
+    if (ctx->writeBuffer!=NULL) {
+        _ctx_back_to_stack(ctx, ctx->writeBuffer);
+        ctx->writeBuffer = NULL;
+    }
+    LeaveCriticalSection(&ctx->lock);
+
+    _ctx_release(ctx);          // 最後の参照ならここで解放される
+
+    if (FAILED(hr)) return FALSE;
+    return TRUE;
+}
+
+
+
+////////////////////////////////////////////////////////////////////////////////////
 // CWinAudioStream
 
 CWinAudioStream::CWinAudioStream(IMediaObject* pObj)
@@ -96,16 +404,9 @@ CWinAudioStream::CWinAudioStream(IMediaObject* pObj)
     m_cRef              = 1;
     m_pMediaObj         = pObj;
 
-    m_writeBuffer       = NULL;
-    m_readBuffer        = NULL;
-    m_readBufferSize    = 0;
-    m_readBufferCount   = 0;
-    m_readBufferIndex   = 0;
-    //
-    m_hStopEvent        = NULL;
-    m_hDataReady        = NULL;
-    //
+    m_ctx               = NULL;
     m_captureThread     = NULL;
+    m_readBufferCount   = 0;
 
     m_hWave             = NULL;
     m_waveHeaders       = NULL;
@@ -121,25 +422,26 @@ CWinAudioStream::CWinAudioStream(IMediaObject* pObj)
 
 
 
+/**
+CWinAudioStream::~CWinAudioStream()
+
+出力を閉じ，キャプチャを停止してから資源を解放する．
+キャプチャスレッドの終了を確認できなかった場合でも，スレッドが使う資源はキャプチャコンテキストにあり，
+スレッドが終了時に解放するので，ここで解放するこのオブジェクトの資源をスレッドが参照することはない．
+出力バッファは closeOutput() が安全に解放できなかった場合は解放しない（リークを許容する）．
+*/
 CWinAudioStream::~CWinAudioStream()
 {
     DEBUG_INFO("DESTRUCTOR: CWinAudioStream: START\n");
     //
     closeOutput();
-    stopCapture();
+    if (!stopCaptureThread()) {
+        DEBUG_ERROR("CWinAudioStream::~CWinAudioStream(): ERROR: capture thread is still running. its resources are released by the thread.\n");
+    }
 
-    // 停止後なので，イベントを使用するスレッドは存在しない
-    if (m_hStopEvent!=NULL) {
-        CloseHandle(m_hStopEvent);
-        m_hStopEvent = NULL;
-    }
-    if (m_hDataReady!=NULL) {
-        CloseHandle(m_hDataReady);
-        m_hDataReady = NULL;
-    }
     free_Buffer(&m_streamData);
 
-    // コンストラクタの AddRef() に対応
+    // コンストラクタの AddRef() に対応（キャプチャコンテキストは別に参照を持つ）
     if (m_pMediaObj!=NULL) {
         m_pMediaObj->Release();
         m_pMediaObj = NULL;
@@ -152,76 +454,99 @@ CWinAudioStream::~CWinAudioStream()
 
 
 
+WinAudioCaptureContext*  CWinAudioStream::acquireContext(void)
+{
+    EnterCriticalSection(&m_lock);
+    WinAudioCaptureContext* ctx = m_ctx;
+    _ctx_addref(ctx);
+    LeaveCriticalSection(&m_lock);
+
+    return ctx;
+}
+
+
+
+BOOL  CWinAudioStream::IsCapturing(void)
+{
+    WinAudioCaptureContext* ctx = acquireContext();
+    if (ctx==NULL) return FALSE;
+
+    BOOL ret = (WaitForSingleObject(ctx->hStop, 0)!=WAIT_OBJECT_0);
+    _ctx_release(ctx);
+    return ret;
+}
+
+
+
 /**
 BOOL  CWinAudioStream::startCapture(WAVEFORMATEX* fmt)
 
 キャプチャを開始する．fmt が NULL の場合はメディアオブジェクトの現在の出力形式を使用する．
 キャプチャにはメディアオブジェクトが必要なので，fmt を指定してもメディアオブジェクトが NULL なら失敗する．
 
-@retval FALSE  メディアオブジェクトが無い，既にキャプチャ中，形式が不正，資源の確保やスレッドの起動に失敗した．
+@retval FALSE  メディアオブジェクトが無い，既にキャプチャ中（停止していない），形式が不正，資源の確保やスレッドの起動に失敗した．
 */
 BOOL  CWinAudioStream::startCapture(WAVEFORMATEX* fmt)
 {
     if (m_pMediaObj==NULL) return FALSE;
-    if (m_captureThread!=NULL) return FALSE;            // 二重開始の拒否
+
+    EnterCriticalSection(&m_lock);
+    if (m_ctx!=NULL || m_captureThread!=NULL) {         // 二重開始の拒否
+        LeaveCriticalSection(&m_lock);
+        return FALSE;
+    }
 
     // フォーマット
     WAVEFORMATEX* format = NULL;
     if (fmt!=NULL) format = _dup_waveformat(fmt, (size_t)-1);
     else           format = _get_media_waveformat(m_pMediaObj);
-    if (format==NULL) return FALSE;
-
+    if (format==NULL) {
+        LeaveCriticalSection(&m_lock);
+        return FALSE;
+    }
     unsigned __int64 bufsz = (unsigned __int64)format->nSamplesPerSec*format->nBlockAlign;     // 1秒分
     ::free(format);
-    if (bufsz==0 || bufsz>(unsigned __int64)(INT_MAX-1)) return FALSE;
-
-    // イベント（破棄時まで保持する）
-    if (m_hStopEvent==NULL) m_hStopEvent = CreateEvent(NULL, TRUE,  FALSE, NULL);   // 手動リセット
-    if (m_hDataReady==NULL) m_hDataReady = CreateEvent(NULL, FALSE, FALSE, NULL);   // 自動リセット
-    if (m_hStopEvent==NULL || m_hDataReady==NULL) return FALSE;
-    ResetEvent(m_hStopEvent);
-    ResetEvent(m_hDataReady);
-
-    m_readBufferSize  = (ULONG)bufsz;
-    m_readBufferCount = 0;
-    m_readBufferIndex = 0;
-    m_readBuffer      = NULL;
-    m_writeBuffer     = NULL;
-
-    // make Stack
-    BOOL ok = TRUE;
-    EnterCriticalSection(&m_lock);
-    for (UINT i=0; i<MaxReadBuffers; i++) {
-        CWinMediaBuffer* pMediaBuf = new CWinMediaBuffer(m_readBufferSize);
-        if (pMediaBuf->getBuffer()==NULL || pMediaBuf->getBuffer()->buf==NULL) {
-            delete pMediaBuf;
-            ok = FALSE;
-            break;
-        }
-        m_bufferStack.push(pMediaBuf);
-    }
-    LeaveCriticalSection(&m_lock);
-
-    // 読み出し用（stopCapture() では解放しない．再開始時と破棄時に解放する）
-    free_Buffer(&m_streamData);
-    if (ok) {
-        m_streamData = make_Buffer((int)m_readBufferSize);
-        if (m_streamData.buf==NULL) ok = FALSE;
-    }
-
-    // スレッドの起動
-    if (ok) {
-        m_captureThread = AfxBeginThread(CaptureThread, (LPVOID)this, THREAD_PRIORITY_NORMAL, 0, CREATE_SUSPENDED);
-        if (m_captureThread==NULL) ok = FALSE;
-    }
-    if (!ok) {
-        SetEvent(m_hStopEvent);
-        stopCapture();
+    if (bufsz==0 || bufsz>(unsigned __int64)(INT_MAX-1)) {
+        LeaveCriticalSection(&m_lock);
         return FALSE;
     }
 
-    m_captureThread->m_bAutoDelete = FALSE;             // 終了後も CWinThread を保持し，stopCapture() で delete する
-    m_captureThread->ResumeThread();
+    WinAudioCaptureContext* ctx = _ctx_create(m_pMediaObj, (ULONG)bufsz);
+    if (ctx==NULL) {
+        LeaveCriticalSection(&m_lock);
+        return FALSE;
+    }
+
+    // 読み出し用（stopCapture() では解放しない．再開始時と破棄時に解放する）
+    free_Buffer(&m_streamData);
+    m_streamData = make_Buffer((int)bufsz);
+    if (m_streamData.buf==NULL) {
+        _ctx_release(ctx);
+        LeaveCriticalSection(&m_lock);
+        return FALSE;
+    }
+
+    // スレッドの起動（スレッド用の参照を渡す）
+    _ctx_addref(ctx);
+    CWinThread* thread = AfxBeginThread(_capture_thread, (LPVOID)ctx, THREAD_PRIORITY_NORMAL, 0, CREATE_SUSPENDED);
+    if (thread==NULL) {
+        _ctx_release(ctx);                              // スレッド用
+        _ctx_release(ctx);                              // このオブジェクト用
+        LeaveCriticalSection(&m_lock);
+        return FALSE;
+    }
+    thread->m_bAutoDelete = FALSE;                      // 終了後も CWinThread を保持し，stopCapture() で delete する
+
+    m_ctx             = ctx;
+    m_captureThread   = thread;
+    m_readBufferCount = 0;
+    LeaveCriticalSection(&m_lock);
+
+    if (thread->ResumeThread()==(DWORD)-1) {
+        DEBUG_ERROR("CWinAudioStream::startCapture(): ERROR: failed to resume capture thread!!\n");
+        stopCaptureThread();
+        return FALSE;
+    }
     ::Sleep(10);
 
     return TRUE;
@@ -232,51 +557,66 @@ BOOL  CWinAudioStream::startCapture(WAVEFORMATEX* fmt)
 /**
 void  CWinAudioStream::stopCapture(void)
 
-キャプチャを停止し，スレッドの終了を待ってからバッファを解放する．
-読み出し中の Read() は停止イベントにより待機から解放される．イベントのハンドルは破棄時までクローズしない．
-スレッドの終了を確認できなかった場合は，スレッドが使用中の可能性があるバッファを解放しない．
+キャプチャを停止する．処理は stopCaptureThread() を参照．
 */
 void  CWinAudioStream::stopCapture(void)
 {
-    if (m_hStopEvent!=NULL) SetEvent(m_hStopEvent);    // 手動リセットなので通知を取りこぼさない
-    if (m_hDataReady!=NULL) SetEvent(m_hDataReady);
+    stopCaptureThread();
+}
 
-    BOOL thread_done = TRUE;
-    if (m_captureThread!=NULL) {
-        // スレッドが終了するまで待つ
-        DWORD ret = WaitForSingleObject(m_captureThread->m_hThread, INFINITE);
-        if (ret==WAIT_OBJECT_0) {
-            delete m_captureThread;                     // m_hThread は CWinThread のデストラクタがクローズする
-            m_captureThread = NULL;
-        }
-        else {
-            DEBUG_ERROR("CWinAudioStream::stopCapture(): ERROR: failed to wait for capture thread!!\n");
-            thread_done = FALSE;
-        }
-    }
-    if (!thread_done) return;                           // 使用中の可能性がある資源は解放しない
 
-    //
+
+/**
+BOOL  CWinAudioStream::stopCaptureThread(void)
+
+キャプチャを停止する．停止を通知し，スレッドの終了を最大 _StopWaitMsec ミリ秒待つ．
+読み出し中の Read() は停止イベントにより待機から解放される．
+
+スレッドの終了を確認できた場合は CWinThread を削除し，キャプチャコンテキスト（バッファ，イベント）を解放する
+（Read() の実行中ならその終了時に解放される）．
+確認できなかった場合（待機の失敗やタイムアウト）は，このオブジェクト側の参照だけを手放す．
+コンテキストはスレッドが終了時に解放する．スレッドが使用中の可能性がある CWinThread は削除しない（リークを許容する）．
+
+@retval TRUE   スレッドの終了を確認した，またはキャプチャしていなかった．
+@retval FALSE  スレッドの終了を確認できなかった．
+*/
+BOOL  CWinAudioStream::stopCaptureThread(void)
+{
     EnterCriticalSection(&m_lock);
-
-    Back2BufferStackAll();
-
-    // 書き込み途中のバッファ（スタックにもキューにも無い）を回収する
-    if (m_writeBuffer!=NULL) {
-        Back2BufferStack(m_writeBuffer);
-        m_writeBuffer = NULL;
-    }
-
-    // delete Stack
-    while(!m_bufferStack.empty()) {
-        CWinMediaBuffer* pMediaBuf = m_bufferStack.top();
-        m_bufferStack.pop();
-        delete pMediaBuf;
-    }
-
+    WinAudioCaptureContext* ctx = m_ctx;
+    CWinThread* thread = m_captureThread;
+    m_ctx = NULL;
+    m_captureThread = NULL;
     LeaveCriticalSection(&m_lock);
 
-    return;
+    if (ctx==NULL) return TRUE;
+
+    SetEvent(ctx->hStop);                               // 手動リセットなので通知を取りこぼさない
+    SetEvent(ctx->hDataReady);
+
+    BOOL done = TRUE;
+    if (thread!=NULL) {
+        DWORD ret = WaitForSingleObject(thread->m_hThread, _StopWaitMsec);
+        if (ret==WAIT_OBJECT_0) {
+            delete thread;                              // m_hThread は CWinThread のデストラクタがクローズする
+        }
+        else {
+            DEBUG_ERROR("CWinAudioStream::stopCapture(): ERROR: failed to wait for capture thread (%u)!!\n", ret);
+            done = FALSE;
+        }
+    }
+
+    // 読み出し中のバッファを戻す
+    EnterCriticalSection(&ctx->lock);
+    if (ctx->readBuffer!=NULL) {
+        _ctx_back_to_stack(ctx, ctx->readBuffer);
+        ctx->readBuffer = NULL;
+    }
+    ctx->readIndex = 0;
+    LeaveCriticalSection(&ctx->lock);
+
+    _ctx_release(ctx);
+    return done;
 }
 
 
@@ -423,6 +763,7 @@ void  CWinAudioStream::freeOutputHeaders(void)
 /**
 キャプチャしたデータを最大 cbBuffer バイト読み出す．データが揃うまで待つ．
 キャプチャが停止（またはキャプチャスレッドが異常終了）すると，それまでに読み出した分を返す．
+実行中はキャプチャコンテキストの参照を持つので，並行して stopCapture() が呼ばれても資源は解放されない．
 */
 STDMETHODIMP  CWinAudioStream::Read(void* pData, ULONG cbBuffer, ULONG *pcbRead)
 {
@@ -430,20 +771,27 @@ STDMETHODIMP  CWinAudioStream::Read(void* pData, ULONG cbBuffer, ULONG *pcbRead)
     *pcbRead = 0;
     if (pData==NULL && cbBuffer>0) return E_INVALIDARG;
 
-    ULONG bytesPendingToRead = cbBuffer;                // バッファの残り
+    WinAudioCaptureContext* ctx = acquireContext();
+    if (ctx==NULL) return S_OK;                         // キャプチャしていない
 
-    while (bytesPendingToRead>0 && IsCapturing()) {
-        ReadOneBuffer((BYTE**)&pData, &bytesPendingToRead);
-        if (bytesPendingToRead>0 && m_readBuffer==NULL) {
+    ULONG bytesPendingToRead = cbBuffer;                // バッファの残り
+    BYTE* ptr = (BYTE*)pData;
+
+    while (bytesPendingToRead>0) {
+        BOOL empty = _ctx_read_one_buffer(ctx, &ptr, &bytesPendingToRead);
+        if (bytesPendingToRead==0) break;
+        if (empty) {
+            if (WaitForSingleObject(ctx->hStop, 0)==WAIT_OBJECT_0) break;      // 停止済み
             // データの到着か停止のどちらかを待つ
-            HANDLE handles[2] = { m_hDataReady, m_hStopEvent };
+            HANDLE handles[2] = { ctx->hDataReady, ctx->hStop };
             DWORD  ret = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
             if (ret!=WAIT_OBJECT_0 && ret!=WAIT_OBJECT_0+1) break;
         }
     }
+    _ctx_release(ctx);
 
     ULONG bytesRead = cbBuffer - bytesPendingToRead;    // 読み込んだデータ長
-    m_readBufferCount += bytesRead;
+    InterlockedExchangeAdd((volatile LONG*)&m_readBufferCount, (LONG)bytesRead);
 
     *pcbRead = bytesRead;
 
@@ -500,240 +848,3 @@ STDMETHODIMP  CWinAudioStream::Write(const void* pbuf, ULONG bufsz, ULONG* pcbWr
 
     return S_OK;
 }
-
-
-
-
-////////////////////////////////////////////////////////////////////////////////////
-// Private CWinAudioStream methods
-
-CWinMediaBuffer*  CWinAudioStream::GetWriteBuffer()
-{
-    CWinMediaBuffer* pMediaBuf = NULL;
-
-    EnterCriticalSection(&m_lock);
-
-    if (m_bufferStack.size()>0) {
-        pMediaBuf = m_bufferStack.top();
-        m_bufferStack.pop();
-        pMediaBuf->SetLength(0);
-    }
-    else if (m_bufferQueue.size()>0) {
-        pMediaBuf = m_bufferQueue.front();
-        m_bufferQueue.pop();
-        pMediaBuf->SetLength(0);
-    }
-
-    LeaveCriticalSection(&m_lock);
-
-    return pMediaBuf;
-}
-
-
-
-void  CWinAudioStream::Back2BufferStack(CWinMediaBuffer* pMediaBuf)
-{
-    if (pMediaBuf!=NULL) {
-        EnterCriticalSection(&m_lock);
-        //
-        pMediaBuf->SetLength(0);
-        m_bufferStack.push(pMediaBuf);
-        //
-        LeaveCriticalSection(&m_lock);
-    }
-}
-
-
-
-void  CWinAudioStream::Back2BufferStackAll()
-{
-    EnterCriticalSection(&m_lock);
-
-    while (m_bufferQueue.size()>0) {
-        CWinMediaBuffer* pMediaBuf = m_bufferQueue.front();
-        m_bufferQueue.pop();
-        Back2BufferStack(pMediaBuf);
-    }
-
-    if (m_readBuffer!=NULL) Back2BufferStack(m_readBuffer);
-
-    m_readBufferIndex = 0;
-    m_readBuffer = NULL;
-    //
-    LeaveCriticalSection(&m_lock);
-}
-
-
-
-/**
-キャプチャしたデータを書き込み用バッファに追記する．バッファが一杯になったらキューに入れ，次のバッファに続きを書く．
-空きバッファが無い場合は，GetWriteBuffer() の規則（最も古い未読バッファの再利用）に従う．
-*/
-void  CWinAudioStream::QueueCapturedData(BYTE* pData, UINT cbData)
-{
-    if (pData==NULL || cbData==0) return;
-
-    while (cbData>0) {
-        if (m_writeBuffer==NULL) m_writeBuffer = GetWriteBuffer();
-        if (m_writeBuffer==NULL) return;                // 空きバッファが無い．残りは破棄する
-
-        BYTE* pWriteData  = NULL;
-        DWORD cbWriteData = 0;
-        DWORD cbMaxLength = 0;
-
-        m_writeBuffer->GetBufferAndLength(&pWriteData, &cbWriteData);
-        m_writeBuffer->GetMaxLength(&cbMaxLength);
-        if (pWriteData==NULL || cbMaxLength==0) return;
-        if (cbWriteData>cbMaxLength) cbWriteData = cbMaxLength;
-
-        DWORD space = cbMaxLength - cbWriteData;         // 加算によるオーバーフローを避ける
-        if (space==0) {
-            QueueCapturedBuffer(m_writeBuffer);
-            m_writeBuffer = NULL;
-            continue;
-        }
-
-        DWORD cbCopy = (cbData<space) ? cbData : space;
-        memcpy(pWriteData + cbWriteData, pData, cbCopy);
-        m_writeBuffer->SetLength(cbWriteData + cbCopy);
-        pData  += cbCopy;
-        cbData -= cbCopy;
-
-        if (cbWriteData + cbCopy==cbMaxLength) {
-            QueueCapturedBuffer(m_writeBuffer);
-            m_writeBuffer = NULL;
-        }
-    }
-}
-
-
-
-void  CWinAudioStream::QueueCapturedBuffer(CWinMediaBuffer* pMediaBuf)
-{
-    EnterCriticalSection(&m_lock);
-
-    m_bufferQueue.push(pMediaBuf);
-    SetEvent(m_hDataReady);
-
-    LeaveCriticalSection(&m_lock);
-}
-
-
-
-void  CWinAudioStream::ReadOneBuffer(BYTE** ppbData, ULONG* pcbData)
-{
-    EnterCriticalSection(&m_lock);
-
-    //
-    if (m_readBuffer==NULL) {
-        if(m_bufferQueue.size()!=0) {
-            m_readBuffer = m_bufferQueue.front();
-            m_bufferQueue.pop();
-        }
-    }
-
-    //
-    if (m_readBuffer!=NULL) {
-        //Copy as much data as we can or need
-        BYTE* pData = NULL;
-        DWORD dwDataLength = 0;
-        m_readBuffer->GetBufferAndLength(&pData, &dwDataLength);
-
-        ULONG cbToCopy = 0;
-        if (dwDataLength>m_readBufferIndex) cbToCopy = min(dwDataLength-m_readBufferIndex, *pcbData);
-        if (cbToCopy>0) memcpy(*ppbData, pData+m_readBufferIndex, cbToCopy);
-        *ppbData = (*ppbData) + cbToCopy;
-        *pcbData = (*pcbData) - cbToCopy;
-        m_readBufferIndex    += cbToCopy;
-
-        //
-        if (m_readBufferIndex>=dwDataLength) {
-            Back2BufferStack(m_readBuffer);
-            m_readBuffer = NULL;
-            m_readBufferIndex = 0;
-
-            if (m_bufferQueue.size()!=0) {
-                m_readBuffer = m_bufferQueue.front();
-                m_bufferQueue.pop();
-            }
-        }
-    }
-
-    LeaveCriticalSection(&m_lock);
-}
-
-
-
-UINT   CWinAudioStream::CaptureThread(LPVOID pParam)
-{
-    CWinAudioStream* pthis = (CWinAudioStream*)pParam;
-    return pthis->CaptureThread();
-}
-
-
-
-UINT  CWinAudioStream::CaptureThread(void)
-{
-    HANDLE mmHandle = NULL;
-    DWORD  mmTaskIndex = 0;
-
-    HRESULT hr = S_OK;
-    bool bContinue = true;
-
-    BYTE* pbOutputBuffer = NULL;
-    CWinMediaBuffer outputBuffer(m_readBufferSize);
-
-    DMO_OUTPUT_DATA_BUFFER OutputBufferStruct = {0};
-    OutputBufferStruct.pBuffer = (IMediaBuffer*)&outputBuffer;
-
-    DWORD dwStatus   = 0;
-    ULONG cbProduced = 0;
-
-    //
-    mmHandle = AvSetMmThreadCharacteristics(_T("Audio"), &mmTaskIndex);
-
-    while(bContinue) {
-        //
-        if (WaitForSingleObject(m_hStopEvent, 0)==WAIT_OBJECT_0) {
-            bContinue = false;
-            continue;
-        }
-
-        do {
-            outputBuffer.clear();
-            OutputBufferStruct.dwStatus = 0;
-
-            hr = m_pMediaObj->ProcessOutput(0, 1, &OutputBufferStruct, &dwStatus);
-            if (FAILED(hr)) {
-                bContinue = false;
-                break;
-            }
-            else if (hr==S_FALSE) {
-                cbProduced = 0;
-            }
-            else {
-                outputBuffer.GetBufferAndLength(&pbOutputBuffer, &cbProduced);
-            }
-
-            // Queue にデータを保存
-            if (cbProduced>0) {
-                QueueCapturedData(pbOutputBuffer, cbProduced);
-                //Write(pbOutputBuffer, cbProduced, NULL);  // for TEST
-            }
-
-        } while (OutputBufferStruct.dwStatus & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE);
-
-        //
-        Sleep(10);
-    }
-
-    // 異常終了の場合も停止状態にして，Read() で待機しているスレッドを解放する
-    SetEvent(m_hStopEvent);
-    SetEvent(m_hDataReady);
-    if (mmHandle!=NULL) AvRevertMmThreadCharacteristics(mmHandle);
-
-    //
-    if (FAILED(hr)) return FALSE;
-    return TRUE;
-}
-
