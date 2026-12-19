@@ -176,15 +176,50 @@ int  jbxwl::cat_ts2Buffer(LPCTSTR str, Buffer* buf)
 
 /////////////////////////////////////////////////////////////////
 // UTF-8, s-Jis
+//
+// ここでの「SJIS」は Windows のコードページ 932 (CP932) を指す．スレッドやシステムの ANSI コードページ
+// (CP_THREAD_ACP / CP_ACP) には依存しない．CP932 は厳密な規格上の Shift_JIS (JIS X 0208) と次の点で異なる．
+//   - NEC 特殊文字，NEC 選定 IBM 拡張文字，IBM 拡張文字を含む（例: ①，㈱，髙）．
+//   - 一部の記号の Unicode への対応が異なる（例: 0x815F は U+FF3C，0x8160 は U+FF5E，0x8161 は U+2225）．
+// 不正なバイト列，および CP932 で表現できない文字は置換せずに変換全体を失敗とし，init_Buffer() を返す．
+// （v1.5.3 までは CP_THREAD_ACP を使い，表現できない文字は '?' 等に置換していた）
 
 
-Buffer  jbxwl::utf8_to_sjis_byStr(CString str)
+#define  _JBXWL_CP_SJIS     932     // Windows の CP932
+
+
+/*
+static Buffer  _wide_to_codepage(const wchar_t* wstr, int wlen, UINT to_cp)
+
+Unicode (UTF-16) の文字列 wstr（wlen 文字，NUL 終端は不要）を to_cp (CP_UTF8 または CP932) に変換する．
+不正なサロゲート（UTF-8 の場合）や to_cp で表現できない文字（CP932 の場合）があれば失敗とする．
+
+@retval 変換結果．buf は NUL 終端される．vldsz は終端 NUL を含まない有効バイト数．
+@retval 失敗した場合は init_Buffer()．
+*/
+static Buffer  _wide_to_codepage(const wchar_t* wstr, int wlen, UINT to_cp)
 {
     Buffer buf = init_Buffer();
-    if (str.IsEmpty()) return buf;
+    if (wstr==NULL || wlen<=0) return buf;
 
-    buf = utf8_to_sjis(CStringA(str).GetBuffer(), CStringA(str).GetLength());
+    DWORD flags = (to_cp==CP_UTF8) ? WC_ERR_INVALID_CHARS : WC_NO_BEST_FIT_CHARS;
+    BOOL  used  = FALSE;
+    BOOL* pused = (to_cp==CP_UTF8) ? NULL : &used;  // CP_UTF8 では既定文字の引数は NULL でなければならない
 
+    int len_dst = WideCharToMultiByte(to_cp, flags, wstr, wlen, NULL, 0, NULL, pused);
+    if (len_dst<=0 || len_dst>=INT_MAX || used) return buf;
+
+    buf = make_Buffer(len_dst);         // len_dst+1 バイトをゼロ初期化して確保する（終端領域）
+    if (buf.buf==NULL) return init_Buffer();
+
+    used = FALSE;
+    int ret = WideCharToMultiByte(to_cp, flags, wstr, wlen, (LPSTR)buf.buf, len_dst, NULL, pused);
+    if (ret!=len_dst || used) {
+        free_Buffer(&buf);
+        return init_Buffer();
+    }
+    buf.buf[len_dst] = '\0';
+    buf.vldsz = len_dst;
     return buf;
 }
 
@@ -193,9 +228,10 @@ Buffer  jbxwl::utf8_to_sjis_byStr(CString str)
 static Buffer  _convert_codepage(void* ptr, size_t len, UINT from_cp, UINT to_cp)
 
 from_cp の文字列 ptr（len バイト，NUL 終端は不要）を Unicode 経由で to_cp に変換する．
+from_cp として不正なバイト列 (MB_ERR_INVALID_CHARS) や to_cp で表現できない文字があれば失敗とする．
 
 @retval 変換結果．buf は NUL 終端される．vldsz は終端 NUL を含まない有効バイト数．
-@retval 入力が NULL/空/長すぎる場合，または変換・確保に失敗した場合は buf==NULL の Buffer（init_Buffer()）．
+@retval 入力が NULL/空/長すぎる場合，または変換・確保に失敗した場合は init_Buffer()．
 */
 static Buffer  _convert_codepage(void* ptr, size_t len, UINT from_cp, UINT to_cp)
 {
@@ -203,34 +239,15 @@ static Buffer  _convert_codepage(void* ptr, size_t len, UINT from_cp, UINT to_cp
     if (ptr==NULL || len==0 || len>=(size_t)INT_MAX) return buf;
 
     // from_cp -> Unicode
-    int len_unic = MultiByteToWideChar(from_cp, 0, (LPCCH)ptr, (int)len, NULL, 0);
+    int len_unic = MultiByteToWideChar(from_cp, MB_ERR_INVALID_CHARS, (LPCCH)ptr, (int)len, NULL, 0);
     if (len_unic<=0) return buf;
 
     wchar_t* buf_unic = new (std::nothrow) wchar_t[len_unic];
     if (buf_unic==NULL) return buf;
 
-    int ret = MultiByteToWideChar(from_cp, 0, (LPCCH)ptr, (int)len, buf_unic, len_unic);
-    if (ret!=len_unic) {
-        delete[] buf_unic;
-        return buf;
-    }
-
-    // Unicode -> to_cp
-    int len_dst = WideCharToMultiByte(to_cp, 0, buf_unic, len_unic, NULL, 0, NULL, NULL);
-    if (len_dst>0 && len_dst<INT_MAX) {
-        buf = make_Buffer(len_dst);         // len_dst+1 バイトをゼロ初期化して確保する（終端領域）
-        if (buf.buf!=NULL) {
-            ret = WideCharToMultiByte(to_cp, 0, buf_unic, len_unic, (LPSTR)buf.buf, len_dst, NULL, NULL);
-            if (ret==len_dst) {
-                buf.buf[len_dst] = '\0';
-                buf.vldsz = len_dst;
-            }
-            else {
-                free_Buffer(&buf);
-                buf = init_Buffer();
-            }
-        }
-        else buf = init_Buffer();
+    int ret = MultiByteToWideChar(from_cp, MB_ERR_INVALID_CHARS, (LPCCH)ptr, (int)len, buf_unic, len_unic);
+    if (ret==len_unic) {
+        buf = _wide_to_codepage(buf_unic, len_unic, to_cp);
     }
 
     delete[] buf_unic;
@@ -239,42 +256,76 @@ static Buffer  _convert_codepage(void* ptr, size_t len, UINT from_cp, UINT to_cp
 
 
 /**
-Buffer  jbxwl::utf8_to_sjis(void* ptr, size_t len)
+Buffer  jbxwl::utf8_to_sjis_byStr(CString str)
 
-UTF-8 の文字列 ptr（len バイト）を CP_THREAD_ACP（日本語環境では Shift-JIS）に変換する．
+文字列 str を CP932 に変換する．
+- Unicode 構成: str の Unicode 文字列をそのまま CP932 に変換する．
+- MBCS 構成: str のバイト列を UTF-8 として解釈し，CP932 に変換する（関数名どおり）．
 
-@attention v1.5.3 より後の版では vldsz は終端 NUL を含まない有効バイト数（以前は終端を含む値，ただし実質不定）．
-@retval 変換結果．失敗時は buf==NULL．
+@attention v1.5.3 までは Unicode 構成でも一度 ACP の CStringA に変換してから UTF-8 として解釈していた．
+@retval 変換結果（vldsz は終端 NUL を含まない）．空，不正な入力，表現できない文字の場合は init_Buffer()．
 */
-Buffer  jbxwl::utf8_to_sjis(void* ptr, size_t len)
+Buffer  jbxwl::utf8_to_sjis_byStr(CString str)
 {
-    return _convert_codepage(ptr, len, CP_UTF8, CP_THREAD_ACP);
+    if (str.IsEmpty()) return init_Buffer();
+
+#ifdef _UNICODE
+    return _wide_to_codepage((LPCWSTR)str, str.GetLength(), _JBXWL_CP_SJIS);
+#else
+    return utf8_to_sjis((void*)(LPCSTR)str, (size_t)str.GetLength());
+#endif
 }
 
 
+/**
+Buffer  jbxwl::utf8_to_sjis(void* ptr, size_t len)
 
+UTF-8 の文字列 ptr（len バイト）を CP932 に変換する．
+
+@attention v1.5.3 より後の版では vldsz は終端 NUL を含まない有効バイト数（以前は終端を含む値，ただし実質不定）．
+@attention v1.5.3 より後の版ではロケールに依存せず CP932 に変換し，不正な UTF-8 や CP932 で表現できない文字は失敗とする．
+@retval 変換結果．失敗時は init_Buffer()（buf==NULL）．
+*/
+Buffer  jbxwl::utf8_to_sjis(void* ptr, size_t len)
+{
+    return _convert_codepage(ptr, len, CP_UTF8, _JBXWL_CP_SJIS);
+}
+
+
+/**
+Buffer  jbxwl::sjis_to_utf8_byStr(CString str)
+
+文字列 str を UTF-8 に変換する．
+- Unicode 構成: str の Unicode 文字列をそのまま UTF-8 に変換する．
+- MBCS 構成: str のバイト列を CP932 として解釈し，UTF-8 に変換する（関数名どおり）．
+
+@attention v1.5.3 までは Unicode 構成でも一度 ACP の CStringA に変換してから CP_THREAD_ACP として解釈していた．
+@retval 変換結果（vldsz は終端 NUL を含まない）．空，不正な入力の場合は init_Buffer()．
+*/
 Buffer  jbxwl::sjis_to_utf8_byStr(CString str)
 {
-    Buffer buf = init_Buffer();
-    if (str.IsEmpty()) return buf;
+    if (str.IsEmpty()) return init_Buffer();
 
-    buf = sjis_to_utf8(CStringA(str).GetBuffer(), CStringA(str).GetLength());
-
-    return buf;
+#ifdef _UNICODE
+    return _wide_to_codepage((LPCWSTR)str, str.GetLength(), CP_UTF8);
+#else
+    return sjis_to_utf8((void*)(LPCSTR)str, (size_t)str.GetLength());
+#endif
 }
 
 
 /**
 Buffer  jbxwl::sjis_to_utf8(void* ptr, size_t len)
 
-CP_THREAD_ACP（日本語環境では Shift-JIS）の文字列 ptr（len バイト）を UTF-8 に変換する．
+CP932 の文字列 ptr（len バイト）を UTF-8 に変換する．
 
 @attention v1.5.3 より後の版では vldsz は終端 NUL を含まない有効バイト数（以前は終端を含む値，ただし実質不定）．
-@retval 変換結果．失敗時は buf==NULL．
+@attention v1.5.3 より後の版ではロケールに依存せず CP932 として解釈し，不正なバイト列は失敗とする．
+@retval 変換結果．失敗時は init_Buffer()（buf==NULL）．
 */
 Buffer  jbxwl::sjis_to_utf8(void* ptr, size_t len)
 {
-    return _convert_codepage(ptr, len, CP_THREAD_ACP, CP_UTF8);
+    return _convert_codepage(ptr, len, _JBXWL_CP_SJIS, CP_UTF8);
 }
 
 

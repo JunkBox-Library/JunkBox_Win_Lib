@@ -87,7 +87,8 @@ void    setResourceLocale(void);    // リソース IDS_STR_LOCALE が示すロ�
 CString getResourceLocale(void);    // リソース IDS_STR_LOCALE が示すロケールを返す．
 void    setSystemLocale(LPCTSTR locale=_T(""));     // システムのロケールを設定する．
 
-// utf-8/sjis
+// utf-8/sjis（sjis は Windows の CP932 に固定．不正な入力・表現できない文字は失敗 (init_Buffer())．vldsz は終端 NUL を含まない）
+// _byStr: Unicode 構成では CString の Unicode 文字列を直接変換し，MBCS 構成では CString のバイト列を関数名どおりに解釈する
 Buffer  utf8_to_sjis_byStr(CString str);
 Buffer  utf8_to_sjis(void* ptr, size_t len);
 Buffer  sjis_to_utf8_byStr(CString str);
