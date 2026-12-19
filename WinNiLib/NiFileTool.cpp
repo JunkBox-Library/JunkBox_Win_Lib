@@ -191,6 +191,11 @@ int  CNiFileTool::readJTextFile(LPCTSTR fname)
     if (frames_data==NULL) return -4;
 
     frames_num = JTXT_Tool->getFramesNumber();
+    if (frames_num<=0) {
+        frames_data = NULL;
+        frames_num  = 0;
+        return -4;
+    }
     frameTool = JTXT_Tool;
 
     playback_time = (frames_data[frames_num-1].msec - frames_data[0].msec)/1000.f;
@@ -228,7 +233,7 @@ BOOL  CNiFileTool::saveJTextfromFile(LPCTSTR tempf, LPCTSTR fname, BOOL force)
         }
     }
 
-    return copyFileWithCounter(tempf, fname);
+    return (copyFileWithCounter(tempf, fname)>0);     // 負の値（エラー）を TRUE としない
 }
 
 
@@ -262,6 +267,11 @@ int  CNiFileTool::readBVHFile(LPCTSTR fname)
     if (frames_data==NULL) return -4;
 
     frames_num = BVH_Tool->getFramesNumber();
+    if (frames_num<=0) {
+        frames_data = NULL;
+        frames_num  = 0;
+        return -4;
+    }
     frameTool  = BVH_Tool;
 
     playback_time = (frames_data[frames_num-1].msec - frames_data[0].msec)/1000.f;
@@ -361,7 +371,7 @@ BOOL  CNiFileTool::writeBVHFile(LPCTSTR fname, BVHSaveParam param)
             vt[j].set(0.0, 0.0, 0.0, 0.0, -1.0);
             qt[j].set(1.0, 0.0, 0.0, 0.0, 0.0, -1.0);
         }
-        for (int j=0; j<frameTool->getJointsNumber(); j++) {
+        for (int j=0; jdat!=NULL && j<frameTool->getJointsNumber(); j++) {    // データが無いフレームは無効値のまま
             int n = jdat[j].joint;
             if (n>=0 && n<NI_TOTAL_JOINT_NUM) {
                 vt[n] = jdat[j].vect;
@@ -428,7 +438,7 @@ BOOL  CNiFileTool::writeBVHFile(LPCTSTR fname, BVHSaveParam param)
             vt[j].set(0.0, 0.0, 0.0, 0.0, -1.0);
             qt[j].set(1.0, 0.0, 0.0, 0.0, 0.0, -1.0);
         }
-        for (int j=0; j<frameTool->getJointsNumber(); j++) {
+        for (int j=0; jdat!=NULL && j<frameTool->getJointsNumber(); j++) {
             int n = jdat[j].joint;
             if (n>=0 && n<NI_TOTAL_JOINT_NUM) {
                 vt[n] = jdat[j].vect;
@@ -499,6 +509,11 @@ int  CNiFileTool::readVMDFile(LPCTSTR fname)
     if (frames_data==NULL) return -4;
 
     frames_num = VMD_Tool->getFramesNumber();
+    if (frames_num<=0) {
+        frames_data = NULL;
+        frames_num  = 0;
+        return -4;
+    }
     frameTool  = VMD_Tool;
 
     playback_time = (frames_data[frames_num-1].msec - frames_data[0].msec)/1000.f;
@@ -641,7 +656,9 @@ void  CNiFileTool::clearJointsData(void)
 
 void  CNiFileTool::getJointsDataSeq(BOOL mirror, int frame)
 {
+    if (frames_data==NULL || frames_num<=0) return;
     if (frame>=0) setFrame(frame);
+    if (frame_ptr<0 || frame_ptr>=frames_num) return;      // nextFrame() 後は frame_ptr==frames_num になり得る
 
     // 静的なデータ
     NiJointData* joint_data = frames_data[frame_ptr].jdat;
@@ -651,6 +668,7 @@ void  CNiFileTool::getJointsDataSeq(BOOL mirror, int frame)
     if (joint_data==NULL) {
         if (frameTool!=NULL) {
             joint_data = frameTool->getJointsData(frame_ptr, playback_fps);
+            joint_num  = Min(joint_num, frameTool->getJointsNumber());    // 返される配列の長さを超えない
         }
     }
     if (joint_data==NULL) return;

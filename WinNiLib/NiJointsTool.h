@@ -314,6 +314,7 @@ protected:
     NiJointData*    jointsData;
 
     void            clearJointsData(int jnum);
+    BOOL            getInterpFrames(int frmnum, int fps, unsigned int* f1, unsigned int* f2, double* t);
 
 protected:
     // Ni Joints

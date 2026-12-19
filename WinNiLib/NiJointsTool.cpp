@@ -1151,6 +1151,57 @@ void  CBaseFrameTool::clearJointsData(int jnum)
 
 
 
+/**
+BOOL  CBaseFrameTool::getInterpFrames(int frmnum, int fps, unsigned int* f1, unsigned int* f2, double* t)
+
+再生フレーム frmnum（fps）の時刻を挟む 2つのフレーム f1, f2 と補間係数 t (0.0〜1.0) を得る．
+
+時刻は framesData[].msec と同じ時間軸で扱う（start_time + 1000/fps*frmnum）．
+フレームが 1つの場合，または時刻が最初のフレーム以前の場合は f1==f2==0, t==0.0 とする．
+同じ時刻のフレームが続く場合は 0で割らずに後のフレーム (t==1.0) を使う．
+
+@retval TRUE   f1, f2, t を設定した．
+@retval FALSE  データが無い，frmnum が範囲外，または該当するフレームが無い．
+*/
+BOOL  CBaseFrameTool::getInterpFrames(int frmnum, int fps, unsigned int* f1, unsigned int* f2, double* t)
+{
+    if (f1==NULL || f2==NULL || t==NULL) return FALSE;
+    if (framesData==NULL || frames_num==0 || frmnum<0) return FALSE;
+
+    if (fps<=0) fps = 30;
+    double rel = 1000.0/fps*frmnum;             // start_time からの経過時間 (ms)
+    if (rel>(double)exec_time) return FALSE;
+    double target = (double)start_time + rel;
+
+    if (frames_num==1 || target<=(double)framesData[0].msec) {
+        *f1 = *f2 = 0;
+        *t  = 0.0;
+        return TRUE;
+    }
+
+    unsigned int f;
+    for (f=1; f<frames_num; f++) {
+        if ((double)framesData[f].msec>=target) break;
+    }
+    if (f>=frames_num) return FALSE;
+
+    *f1 = f - 1;
+    *f2 = f;
+    int dt = framesData[f].msec - framesData[f-1].msec;
+    if (dt>0) {
+        *t = (target - (double)framesData[f-1].msec)/(double)dt;
+        if (*t<0.0) *t = 0.0;
+        else if (*t>1.0) *t = 1.0;
+    }
+    else {
+        *t = 1.0;
+    }
+
+    return TRUE;
+}
+
+
+
 void  CBaseFrameTool::clearVectorData(int jnum)
 {
     if (posVect!=NULL && rotQuat!=NULL) {

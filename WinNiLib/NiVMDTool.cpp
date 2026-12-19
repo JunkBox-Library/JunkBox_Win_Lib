@@ -1,5 +1,6 @@
 ﻿
 #include "NiVMDTool.h"
+#include <io.h>
 
 
 using namespace jbxl;
@@ -205,39 +206,107 @@ void  CNiVMDTool::clear_data(void)
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 //
 
+//
+// VMD ファイルの 1レコード（ボーンのキーフレーム）のファイル上のサイズ．
+// name[15] + frame(uint32) + pos(float x3) + quat(float x4) + param[64] = 111 バイト（構造体のパディングを含まない）
+//
+#define  VMD_FILE_JOINT_DATA_SIZE   (15 + 4 + 4*7 + 64)
+
+// 受け付ける最大のフレーム番号（30fps で 24時間分）．これを超えるデータは異常として拒否する．
+#define  VMD_MAX_FRAME_NUMBER       (VMD_FARME_RATE*60*60*24)
+
+
+// リトルエンディアンの 32bit 整数／浮動小数点数を読み込む
+static BOOL  _vmd_read_uint32(FILE* fp, unsigned int* val)
+{
+    unsigned char b[4];
+    if (fread(b, 1, 4, fp)!=4) return FALSE;
+    *val = (unsigned int)b[0] | ((unsigned int)b[1]<<8) | ((unsigned int)b[2]<<16) | ((unsigned int)b[3]<<24);
+    return TRUE;
+}
+
+
+static BOOL  _vmd_read_float(FILE* fp, double* val)
+{
+    unsigned int u;
+    if (!_vmd_read_uint32(fp, &u)) return FALSE;
+    float f;
+    memcpy(&f, &u, sizeof(float));
+    *val = (double)f;
+    return TRUE;
+}
+
+
+// 固定長（終端 NUL が無い場合がある）の名前からジョイント番号を得る
+static int  _vmd_joint_num(const char* name, size_t len)
+{
+    char buf[32];
+    if (len>=sizeof(buf)) len = sizeof(buf) - 1;
+    memcpy(buf, name, len);
+    buf[len] = '\0';
+    return VMDJointNum(buf);
+}
+
+
+
 /**
 BOOL  CNiVMDTool::readFile(FILE* fp)
 
-VMDファイルを読み込む
+VMDファイルを読み込む．
+
+ヘッダのデータ数がファイルの残りのサイズを超える場合（途中で切れたファイル）は，
+完全に読み込めるレコードまでとする．フレーム番号が VMD_MAX_FRAME_NUMBER を超える場合は FALSE を返す．
 */
 BOOL  CNiVMDTool::readFile(FILE* fp)
 {
     if (fp==NULL) return FALSE;
 
-    clear_data();
+    free_data();                                            // 以前の VMD データも解放する
 
     vmd_datnum = 0;
     vmd_header = readFileHeader(fp);                        // ヘッダ部
     if (vmd_header.data_num==0) return FALSE;
 
-    vmd_frames = readJointsData(fp, vmd_header.data_num);   // 全フレームのデータ
+    // データ数とファイルの残りのサイズの確認
+    __int64 cur = _ftelli64(fp);
+    __int64 len = _filelengthi64(_fileno(fp));
+    if (cur<0 || len<0 || len<cur) return FALSE;
+    unsigned __int64 avail = (unsigned __int64)(len - cur)/VMD_FILE_JOINT_DATA_SIZE;
+    if ((unsigned __int64)vmd_header.data_num>avail) {
+        DEBUG_WARN("CNiVMDTool::readFile(): WARNING: data number (%u) exceeds file size. truncated to %u.\n",
+                                                            vmd_header.data_num, (unsigned int)avail);
+        vmd_header.data_num = (unsigned int)avail;
+        if (vmd_header.data_num==0) return FALSE;
+    }
+
+    unsigned int datnum = vmd_header.data_num;
+    vmd_frames = readJointsData(fp, datnum);                // 全フレームのデータ
     if (vmd_frames==NULL) return FALSE;
-    vmd_datnum = vmd_header.data_num;
+    vmd_datnum = datnum;
+
+    for (unsigned int i=0; i<vmd_datnum; i++) {
+        if (vmd_frames[i].frm_num>(unsigned long)VMD_MAX_FRAME_NUMBER) {
+            DEBUG_WARN("CNiVMDTool::readFile(): WARNING: too large frame number (%lu).\n", vmd_frames[i].frm_num);
+            free_data();
+            return FALSE;
+        }
+    }
 
     //
     joints_num = VMD_JOINT_NUM;
     if (jointsData!=NULL) ::free(jointsData);
     jointsData = (NiJointData*)malloc(sizeof(NiJointData)*joints_num);
     if (jointsData==NULL) {
-        clear_data();
+        free_data();
         return FALSE;
     }
+    memset(jointsData, 0, sizeof(NiJointData)*joints_num);
     clearJointsData(joints_num);
 
     if (posVect==NULL) posVect = (Vector<double>*)malloc(sizeof(Vector<double>)*VMD_JOINT_NUM);
     if (rotQuat==NULL) rotQuat = (Quaternion<double>*)malloc(sizeof(Quaternion<double>)*VMD_JOINT_NUM);
     if (posVect==NULL || rotQuat==NULL) {
-        clear_data();
+        free_data();
         return FALSE;
     }
     clearVectorData(VMD_JOINT_NUM);
@@ -250,17 +319,21 @@ BOOL  CNiVMDTool::readFile(FILE* fp)
 /**
 VMDFileHeader  CNiVMDTool::readFileHeader(FILE* fp)
 
-VMDファイルのヘッダ部を読み込む
+VMDファイルのヘッダ部を読み込む．読み込みに失敗した場合や識別子が異なる場合は data_num==0．
 */
 VMDFileHeader  CNiVMDTool::readFileHeader(FILE* fp)
 {
     VMDFileHeader fhd;
+    memset(&fhd, 0, sizeof(VMDFileHeader));
 
-    fread(fhd.header,   30, 1, fp);
-    fread(fhd.name,     20, 1, fp);
-    fread(&fhd.data_num, 4, 1, fp);
-    
-    if (strcmp(VMD_FILE_HD_ID2, fhd.header)) {
+    if (fread(fhd.header, 1, 30, fp)!=30 || fread(fhd.name, 1, 20, fp)!=20 || !_vmd_read_uint32(fp, &fhd.data_num)) {
+        fhd.data_num = 0;
+        return fhd;
+    }
+
+    // header は固定長（終端 NUL が無い場合がある）なので長さを指定して比較する
+    size_t idlen = strlen(VMD_FILE_HD_ID2);
+    if (strncmp(VMD_FILE_HD_ID2, fhd.header, idlen) || (idlen<sizeof(fhd.header) && fhd.header[idlen]!='\0')) {
         fhd.data_num = 0;
     }
 
@@ -270,19 +343,35 @@ VMDFileHeader  CNiVMDTool::readFileHeader(FILE* fp)
 
 
 /**
-VMDJointData  CNiVMDTool::readJointData(FILE* fp)
+BOOL  CNiVMDTool::readJointData(FILE* fp, VMDJointData* frame)
 
 VMDファイルから 1フレーム（ジョイント）の VMDJointDataを読み込む．@n
-sizeof(VMDJointData)==15 + (4+4x7+64)
+ファイル上は 15 + 4 + 4x7 + 64 バイト．構造体のサイズやパディングには依存せず，項目ごとに読み込む．
+座標とクォータニオンはファイル上は 32bit 浮動小数点数で，double に変換して格納する．
+
+@retval TRUE   1レコードを読み込んだ．
+@retval FALSE  読み込みに失敗した（レコードの途中で終わった場合を含む）．frame はゼロクリアされる．
 */
-VMDJointData  CNiVMDTool::readJointData(FILE* fp)
+BOOL  CNiVMDTool::readJointData(FILE* fp, VMDJointData* frame)
 {
-    VMDJointData frame;
+    if (fp==NULL || frame==NULL) return FALSE;
+    memset(frame, 0, sizeof(VMDJointData));
 
-    fread(frame.name,     15, 1, fp);
-    fread(&frame.frm_num, 96, 1, fp);   // 4 + 4x7 + 64
+    unsigned int frm = 0;
+    BOOL ok = (fread(frame->name, 1, 15, fp)==15);
+    ok = ok && _vmd_read_uint32(fp, &frm);
+    ok = ok && _vmd_read_float(fp, &frame->posx);
+    ok = ok && _vmd_read_float(fp, &frame->posy);
+    ok = ok && _vmd_read_float(fp, &frame->posz);
+    ok = ok && _vmd_read_float(fp, &frame->qutx);
+    ok = ok && _vmd_read_float(fp, &frame->quty);
+    ok = ok && _vmd_read_float(fp, &frame->qutz);
+    ok = ok && _vmd_read_float(fp, &frame->qutw);
+    ok = ok && (fread(frame->param, 1, 64, fp)==64);
+    frame->frm_num = frm;
 
-    return frame;
+    if (!ok) memset(frame, 0, sizeof(VMDJointData));
+    return ok;
 }
 
 
@@ -291,19 +380,31 @@ VMDJointData  CNiVMDTool::readJointData(FILE* fp)
 VMDJointData*  CNiVMDTool::readJointsData(FILE* fp, unsigned int& frmnum)
 
 全フレーム＆ジョイントの  VMDJointDataを読み込む．@n
-ジョイント間でフレームの同期は取られていない．
+ジョイント間でフレームの同期は取られていない．@n
+frmnum には読み込んだレコード数が返る．
 */
 VMDJointData*  CNiVMDTool::readJointsData(FILE* fp, unsigned int& frmnum)
 {
+    if (fp==NULL || frmnum==0) {
+        frmnum = 0;
+        return NULL;
+    }
+    if ((unsigned __int64)frmnum*sizeof(VMDJointData)>(unsigned __int64)((size_t)-1)/2) {
+        frmnum = 0;
+        return NULL;
+    }
+
     VMDJointData* motion_data = (VMDJointData*)malloc(frmnum*sizeof(VMDJointData));
-    if (motion_data==NULL) return NULL;
+    if (motion_data==NULL) {
+        frmnum = 0;
+        return NULL;
+    }
     memset(motion_data, 0, frmnum*sizeof(VMDJointData));
 
     //
     unsigned int num = 0;
     while(num<frmnum) {
-        motion_data[num] = readJointData(fp);
-        if (feof(fp)) break;
+        if (!readJointData(fp, &motion_data[num])) break;     // 読み込み失敗（途中で終わったレコードは使わない）
         num++;  
     }
 
@@ -332,9 +433,16 @@ NiFrameData*  CNiVMDTool::getFramesData(void)
     joints_num = VMD_JOINT_NUM;
 
     /////////////////////////////////
-    if (framesData!=NULL) clear_data();
+    // 以前のフレームデータのみを解放する（clear_data() は jointsData 等も解放してしまうので使わない）
+    if (framesData!=NULL) ::freeFramesData(framesData, frames_num);
+    if (dmy_frames!=NULL) ::freeFramesData(dmy_frames, dmy_frmnum);
+    framesData = NULL;
+    frames_num = 0;
+    dmy_frames = NULL;
+    dmy_frmnum = 0;
+
     framesData = convert2FrameData(vmd_frames, vmd_datnum, frames_num);
-    if (framesData==NULL) return NULL;
+    if (framesData==NULL || frames_num==0) return NULL;
 
     calcJointRotation();
     /////////////////////////////////
@@ -349,10 +457,15 @@ NiFrameData*  CNiVMDTool::getFramesData(void)
     }
 
     /**/
-    dmy_frmnum = (int)(framesData[frames_num-1].frmn*rate_frame);
-    dmy_frames = makeFramesData(dmy_frmnum, 0, NULL);
+    // 最終フレーム番号が 0（キーフレームが 1つ）の場合も 1フレームは再生できるようにする
+    dmy_frmnum = (unsigned int)(framesData[frames_num-1].frmn*rate_frame);
+    if (dmy_frmnum==0) dmy_frmnum = 1;
+    dmy_frames = makeFramesData((int)dmy_frmnum, 0, NULL);
     if (dmy_frames==NULL) {
         dmy_frmnum = frames_num;
+        start_time = framesData[0].msec;
+        stop_time  = framesData[frames_num-1].msec;
+        exec_time  = stop_time - start_time;
         return framesData;
     }
 
@@ -429,7 +542,7 @@ NiFrameData*  CNiVMDTool::convert2FrameData(VMDJointData* motion_data, unsigned 
         ni_joints[i].msec = (int)(frm_num*33.3333333333333);        // msec
         //
         while (frm_num==motion_data[datacnt].frm_num) {
-            int joint = VMDJointNum(motion_data[datacnt].name);
+            int joint = _vmd_joint_num(motion_data[datacnt].name, sizeof(motion_data[datacnt].name));   // name は終端 NUL が無い場合がある
             if (joint>=0) {
                 NiJointData* jdat = &(ni_joints[i].jdat[joint]);
                 jdat->joint  = joint;
@@ -712,6 +825,9 @@ frmnumのデータが存在しない場合は，補間する．
 */
 NiJointData*  CNiVMDTool::getJointsData(int frmnum, int fps)
 {
+    if (framesData==NULL || frames_num==0 || jointsData==NULL || frmnum<0) return NULL;
+    if (fps<=0) fps = VMD_FARME_RATE;
+
     clearJointsData(joints_num);
     
     frmnum = (int)((double)frmnum*VMD_FARME_RATE/(double)fps);
@@ -732,7 +848,9 @@ NiJointData*  CNiVMDTool::getJointsData(int frmnum, int fps)
                 jointsData[j].quat = framesData[en_index].jdat[j].quat;
             }
             else {
-                st_index = framesData[en_index-1].jdat[j].index;
+                // index が無効 (-1) の場合は直前のフレームを使う
+                int sidx = framesData[en_index-1].jdat[j].index;
+                st_index = (sidx>=0 && (unsigned int)sidx<frames_num) ? (unsigned int)sidx : en_index-1;
                 while (en_index<frames_num && en_index!=framesData[en_index].jdat[j].index) en_index++;
 
                 if (en_index==frames_num) {
@@ -742,7 +860,9 @@ NiJointData*  CNiVMDTool::getJointsData(int frmnum, int fps)
                 else {
                     NiJointData st_joint = framesData[st_index].jdat[j];
                     NiJointData en_joint = framesData[en_index].jdat[j];
-                    double tparam = ((double)(frmnum - framesData[st_index].frmn))/(framesData[en_index].frmn - framesData[st_index].frmn);
+                    int    frmdif = framesData[en_index].frmn - framesData[st_index].frmn;
+                    double tparam = 1.0;        // 同じフレーム番号の場合は 0で割らずに後のフレームを使う
+                    if (frmdif>0) tparam = ((double)(frmnum - framesData[st_index].frmn))/(double)frmdif;
                     jointsData[j].vect = BSplineInterp4 (st_joint.vect, en_joint.vect, tparam);
                     jointsData[j].quat = SlerpQuaternion(st_joint.quat, en_joint.quat, tparam);
                 }

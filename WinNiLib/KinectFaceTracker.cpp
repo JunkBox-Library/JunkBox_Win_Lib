@@ -169,10 +169,10 @@ void  CKinectFaceTracker::drawFaceRect(ExCmnHead* viewdata, int scale, BOOL mirr
 
         RECT rect = getFaceRect();
         int xs, xe, ys, ye;
+        if (scale<=0) scale = 1;        // 割り算の前に補正する
         ys = rect.top/scale;
         ye = rect.bottom/scale;
 
-        if (scale<=0) scale = 1;
         if (mirror) {
             xs = rect.left/scale;
             xe = rect.right/scale;

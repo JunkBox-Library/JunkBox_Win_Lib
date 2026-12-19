@@ -10,6 +10,33 @@ using namespace jbxl;
 using namespace jbxwl;
 
 
+/*
+フレームのテクスチャをロックして，データを dst (dstlen バイト) にコピーする．
+LockRect の失敗，Pitch や pBits の異常，コピー先の容量不足の場合はコピーせずに FALSE を返す．
+ロックに成功した場合は必ずアンロックする．
+*/
+static BOOL  _copy_locked_frame(INuiFrameTexture* tex, uByte* dst, int dstlen, int ysize)
+{
+    if (tex==NULL || dst==NULL || dstlen<=0 || ysize<=0) return FALSE;
+
+    NUI_LOCKED_RECT rect;
+    HRESULT hrt = tex->LockRect(0, &rect, NULL, 0);
+    if (FAILED(hrt)) return FALSE;
+
+    BOOL ret = FALSE;
+    if (rect.Pitch>0 && rect.pBits!=NULL) {
+        __int64 len = (__int64)rect.Pitch*ysize;
+        if (len<=(__int64)dstlen && len<=(__int64)rect.size) {
+            memcpy(dst, (char*)rect.pBits, (size_t)len);
+            ret = TRUE;
+        }
+    }
+    tex->UnlockRect(0);
+
+    return ret;
+}
+
+
 //////////////////////////////////////////////////////////////////////////////////////////
 // Device
 
@@ -154,6 +181,11 @@ BOOL  CKinectDevice::create_Image(void)
     image->m_nfps = 30;
 
     if (image->m_data==NULL) image->make_data();    // 4byte/pixcel
+    if (image->m_data==NULL) {
+        delete_Image();
+        m_err_mesg = _T("CKinectDevice::create_Image(): ERROR: Fail to allocate memory for Image.");
+        return FALSE;
+    }
 
     return TRUE;
 }
@@ -191,6 +223,11 @@ BOOL  CKinectDevice::create_Depth(void)
     depth->m_nfps = 30;
 
     if (depth->m_data==NULL) depth->make_data();    // 2byte/pixcel
+    if (depth->m_data==NULL) {
+        delete_Depth();
+        m_err_mesg = _T("CKinectDevice::create_Depth(): ERROR: Fail to allocate memory for Depth.");
+        return FALSE;
+    }
 //  if (!depth->has_map)     depth->make_map();
 
     return TRUE;
@@ -289,13 +326,8 @@ BOOL  CKinectDevice::wait_Image(DWORD msec)
         HRESULT hrt = context->NuiImageStreamGetNextFrame(image->m_stream, 0, &imageFrame); // 0 msec wait
         if (FAILED(hrt)) return FALSE;
         //
-        NUI_LOCKED_RECT rect;
-        imageFrame.pFrameTexture->LockRect(0, &rect, NULL, 0);
-        long int len = rect.Pitch*image->m_ysize;
-
-        memcpy(image->m_data, (char*)rect.pBits, len);
-        imageFrame.pFrameTexture->UnlockRect(0);
-        context->NuiImageStreamReleaseFrame(image->m_stream, &imageFrame);
+        ret = _copy_locked_frame(imageFrame.pFrameTexture, image->m_data, image->m_data_len, image->m_ysize);
+        context->NuiImageStreamReleaseFrame(image->m_stream, &imageFrame);   // コピーの成否に関わらず解放する
     }
 
     return ret;
@@ -314,13 +346,8 @@ BOOL  CKinectDevice::wait_Depth(DWORD msec)
         if (FAILED(hrt)) return FALSE;
 
         //
-        NUI_LOCKED_RECT rect;
-        depthFrame.pFrameTexture->LockRect(0, &rect, NULL, 0);
-        long int len = rect.Pitch*depth->m_ysize;
-    
-        memcpy(depth->m_data, (char*)rect.pBits, len);
-        depthFrame.pFrameTexture->UnlockRect(0);
-        context->NuiImageStreamReleaseFrame(depth->m_stream, &depthFrame);
+        ret = _copy_locked_frame(depthFrame.pFrameTexture, depth->m_data, depth->m_data_len, depth->m_ysize);
+        context->NuiImageStreamReleaseFrame(depth->m_stream, &depthFrame);   // コピーの成否に関わらず解放する
     }
 
     return ret;
@@ -455,8 +482,8 @@ int  CKinectDevice::get_TrackingUser(int duser)
 void  CKinectDevice::delete_Context(void)
 {
     if (context!=NULL) {
+        context->NuiShutdown();         // Release() の後ではインターフェイスを使えないので先に停止する
         context->Release();
-        context->NuiShutdown();
         context = NULL;
     }
     return;
@@ -545,8 +572,9 @@ void  CKinectImage::make_data(void)
 {
     if (m_xsize<=0 || m_ysize<=0) return;
 
-    m_data_len = m_xsize*m_ysize*4; // 4Byte/pixcel
-    m_data = (uByte*)malloc(m_data_len);
+    m_data_len = 0;
+    m_data = (uByte*)malloc((size_t)m_xsize*m_ysize*4);    // 4Byte/pixcel
+    if (m_data!=NULL) m_data_len = m_xsize*m_ysize*4;      // 確保に失敗した場合は 0 のまま
 
     return;
 }
@@ -597,8 +625,9 @@ void  CKinectDepth::make_data(void)
 {
     if (m_xsize<=0 || m_ysize<=0) return;
 
-    m_data_len = m_xsize*m_ysize*2; // 2Byte/pixcel
-    m_data = (uByte*)malloc(m_data_len);
+    m_data_len = 0;
+    m_data = (uByte*)malloc((size_t)m_xsize*m_ysize*2);    // 2Byte/pixcel
+    if (m_data!=NULL) m_data_len = m_xsize*m_ysize*2;      // 確保に失敗した場合は 0 のまま
 
     return;
 }
@@ -761,7 +790,7 @@ uWord  CKinectDepth::get_depth(int i, int j)
     if (has_map) {
         int len = j*m_xsize + i;
         int ii = m_xmap_i2d[len];
-        int jj = m_xmap_i2d[len];
+        int jj = m_ymap_i2d[len];
         if (ii>=0 && jj>=0) {
             val = ::NuiDepthPixelToDepth(ptr[jj*m_xsize+ii]);
         }

@@ -47,6 +47,69 @@ void  CNiJTextTool::clear_data(void)
 ///////////////////////////////////////////////////////////////////
 //
 
+/*
+ジョイントデータ行（行頭が空白）を解析して jdat に格納する．
+
+書式: " ジョイント名 px py pz qx qy qz qs [th]"
+ジョイント名が L_ID-1 文字を超える場合や数値が 7個に満たない場合は，切り詰めや未初期化の値を使わずに
+その行を無効 (joint==-1) とし，警告を出す．th（回転角）は省略可能で，省略時は 0.0．
+*/
+static void  _parse_jtext_joint_line(const char* line, NiJointData* jdat, int index)
+{
+    // 無効値で初期化しておく
+    jdat->joint = -1;
+    jdat->index = index;
+    jdat->vect.init(-1.0);
+    jdat->quat.init(-1.0);
+    jdat->angl  = 0.0;
+    if (line==NULL) return;
+
+    // ジョイント名の切り出し
+    const char* pnm = line;
+    while (*pnm==' ' || *pnm=='\t') pnm++;
+    const char* pen = pnm;
+    while (*pen!='\0' && *pen!=' ' && *pen!='\t') pen++;
+    size_t len = (size_t)(pen - pnm);
+    if (len==0) return;
+    if (len>=L_ID) {
+        DEBUG_WARN("CNiJTextTool::readFile(): WARNING: too long joint name (%d bytes). line is ignored.\n", (int)len);
+        return;
+    }
+    char jname[L_ID];
+    memcpy(jname, pnm, len);
+    jname[len] = '\0';
+
+    // 数値の読み込み
+    double px, py, pz, qx, qy, qz, qs, th = 0.0;
+    int n = sscanf(pen, "%lf %lf %lf %lf %lf %lf %lf %lf", &px, &py, &pz, &qx, &qy, &qz, &qs, &th);
+    if (n<7) {
+        DEBUG_WARN("CNiJTextTool::readFile(): WARNING: invalid joint data line (%s). line is ignored.\n", jname);
+        return;
+    }
+    if (n<8) th = 0.0;
+
+    jdat->vect.set(px, py, pz);
+    jdat->quat.set(qs, qx, qy, qz);
+    jdat->angl  = th;
+    jdat->joint = NiJointNum(jname);
+    return;
+}
+
+
+#define  _IS_JTEXT_TIME_LINE(b)   ((b)[0]>='0' && (b)[0]<='9')    // 行頭が数字の場合はフレーム時間
+#define  _IS_JTEXT_JOINT_LINE(b)  ((b)[0]==' ')                   // 行頭が空白の場合はジョイントデータ
+
+
+
+/**
+BOOL  CNiJTextTool::readFile(FILE* fp)
+
+JointsText ファイルを読み込む．
+
+ファイルの終端（EOF）や読み込みエラーでは処理を終了し，無限ループにならないようにする．
+1回目の走査で数えたフレームが 2回目の走査で揃わなかった場合は，読み込めたフレームまでとし，
+余った領域は解放する．フレームが 1つも無い場合は FALSE を返す．
+*/
 BOOL  CNiJTextTool::readFile(FILE* fp)
 {
     if (fp==NULL) return FALSE;
@@ -54,67 +117,64 @@ BOOL  CNiJTextTool::readFile(FILE* fp)
     clear_data();
 
     Buffer buf = make_Buffer(LDATA);    // Line 読み込み用バッファ
+    if (buf.buf==NULL) return FALSE;
 
     // ファイルヘッダのチェック
-    fgets_Buffer(&buf, fp);
-    if (strncmp(NI_JTXT_FILE_ID, (char*)buf.buf, strlen(NI_JTXT_FILE_ID))) {
+    if (fgets_Buffer(&buf, fp)<=0 || strncmp(NI_JTXT_FILE_ID, (char*)buf.buf, strlen(NI_JTXT_FILE_ID))) {
         free_Buffer(&buf);
         return FALSE;
     }
 
-    // フレーム数を数える
-    int frames = 0;
-    fgets_Buffer(&buf, fp);
-    while(!feof(fp)) {
-        if (buf.buf[0]>='0' && buf.buf[0]<='9') frames++; // 行頭が数字の場合はフレーム時間
-        fgets_Buffer(&buf, fp);
+    // フレーム数と（フレーム毎の最大の）ジョイント数を数える
+    unsigned int frames = 0;
+    int joints = 0;
+    int jnum   = 0;
+    while (fgets_Buffer(&buf, fp)>0) {
+        if (_IS_JTEXT_TIME_LINE(buf.buf)) {
+            if (frames==UINT_MAX) break;
+            frames++;
+            jnum = 0;
+        }
+        else if (_IS_JTEXT_JOINT_LINE(buf.buf) && frames>0) {
+            if (jnum<INT_MAX) jnum++;
+            joints = Max(joints, jnum);
+        }
     }
-    if (frames==0) {
+    if (ferror(fp) || frames==0 || frames>(unsigned int)(INT_MAX/sizeof(NiFrameData))) {
+        free_Buffer(&buf);
+        return FALSE;
+    }
+    if (joints>NI_TOTAL_JOINT_NUM*4) {      // 異常に多いジョイント数は拒否する
+        DEBUG_WARN("CNiJTextTool::readFile(): WARNING: too many joints in a frame (%d).\n", joints);
         free_Buffer(&buf);
         return FALSE;
     }
     frames_num = frames;
-
-    // 各フレームの開始時間を調べる
-    int* frame_msec = (int*)malloc(frames_num*sizeof(int));
-    memset(frame_msec, 0, frames_num*sizeof(int));
-
-    fseek(fp, 0, SEEK_SET);
-    fgets_Buffer(&buf, fp);
-    // 最初のフレーム時間行まで移動
-    while (buf.buf[0]<'0' || buf.buf[0]>'9') fgets_Buffer(&buf, fp);
-
-    int joints = 0;
-    for (unsigned int i=0; i<frames_num; i++) {
-        frame_msec[i] = atoi((char*)buf.buf);
-        //
-        int jnum = 0;
-        fgets_Buffer(&buf, fp);
-        while (!feof(fp) && (buf.buf[0]<'0' || buf.buf[0]>'9')) {
-            if (buf.buf[0]==' ') jnum++;
-            fgets_Buffer(&buf, fp);
-        }
-        joints = Max(joints, jnum);
-    }
     joints_num = joints;
 
     //
     // データ領域の確保
     //
-    jointsData = (NiJointData*)malloc(sizeof(NiJointData)*joints_num);
-    if (jointsData==NULL) {
-        clear_data();
-        return FALSE;
+    if (joints_num>0) {
+        jointsData = (NiJointData*)malloc(sizeof(NiJointData)*joints_num);
+        if (jointsData==NULL) {
+            free_Buffer(&buf);
+            clear_data();
+            return FALSE;
+        }
+        memset(jointsData, 0, sizeof(NiJointData)*joints_num);
+        clearJointsData(joints_num);
     }
-    clearJointsData(joints_num);
 
-    // Frame Data の格納先を作る
-    framesData = makeFramesData(frames_num, joints_num, frame_msec);
-    ::free(frame_msec);
+    // Frame Data の格納先を作る（フレーム時間は読み込み時に設定する）
+    framesData = makeFramesData((int)frames_num, joints_num, NULL);
     if (framesData==NULL) {
         free_Buffer(&buf);
         clear_data();
         return FALSE;
+    }
+    for (unsigned int i=0; i<frames_num; i++) {
+        for (int j=0; j<framesData[i].jnum; j++) framesData[i].jdat[j].angl = 0.0;
     }
 
     if (posVect==NULL) posVect = (Vector<double>*)malloc(sizeof(Vector<double>)*NI_TOTAL_JOINT_NUM);
@@ -129,72 +189,63 @@ BOOL  CNiJTextTool::readFile(FILE* fp)
     //
     // データの読み込み
     //
-    BOOL tmline = FALSE;
+    if (fseek(fp, 0, SEEK_SET)!=0 || fgets_Buffer(&buf, fp)<=0) {   // ヘッダ行を読み飛ばす
+        free_Buffer(&buf);
+        clear_data();
+        return FALSE;
+    }
+
     int  prvms = 0;
-    fseek(fp, 0, SEEK_SET);
+    int  frm   = -1;                    // 読み込み中のフレーム
+    int  jcnt  = 0;                     // 読み込み中のフレームのジョイント数
+    while (fgets_Buffer(&buf, fp)>0) {
+        if (_IS_JTEXT_TIME_LINE(buf.buf)) {
+            if ((unsigned int)(frm+1)>=frames_num) break;     // 1回目の走査より多い場合は打ち切る
+            frm++;
+            jcnt = 0;
 
-    char jname[L_ID];
-    memset(jname, 0, L_ID);
+            int nowms = atoi((char*)buf.buf);
+            if (frm==0) prvms = nowms;
+            int msec = nowms - prvms;
+            if (msec<0) msec += 60000;  // + 60sec
+            prvms = nowms;
 
-    //
-    fgets_Buffer(&buf, fp);
-
-    for (unsigned int i=0; i<frames_num; i++) {
-        // 次のフレーム時間行まで移動
-        while (buf.buf[0]<'0' || buf.buf[0]>'9') fgets_Buffer(&buf, fp);
-
-        int nowms = framesData[i].msec;
-        if (i==0) prvms = nowms;
-        int msec = nowms - prvms;
-        if (msec<0) msec += 60000;  // + 60sec
-        prvms = nowms;
-
-        if (i==0) framesData[0].msec = 0;
-        else      framesData[i].msec = framesData[i-1].msec + msec;
-        framesData[i].frmn = framesData[i].msec;
-        
-        //
-        double px, py, pz;
-        double qx, qy, qz, qs, th;
-
-        NiJointData* jdat = framesData[i].jdat;
-
-        //
-        for (int j=0; j<joints_num; j++) {
-            fgets_Buffer(&buf, fp);
-            while (buf.buf[0]!=' ') {
-                if (buf.buf[0]>='0' || buf.buf[0]<='9') {   // ジョイントデータが途中で終わった?!
-                    tmline = TRUE;          
-                    break;
-                }
-                fgets_Buffer(&buf, fp);                     // コメント行の読み飛ばし
-            }
-            if (tmline) {
-                tmline = FALSE;
-                break;
-            }
-
-            //
-            jname[0] = '\0';
-            px = py = pz = 0.0;
-            qx = qy = qz = 0.0;
-            qs = 1.0;
-            sscanf((char*)buf.buf, "%s %lf %lf %lf %lf %lf %lf %lf %lf", jname, &px, &py, &pz, &qx, &qy, &qz, &qs, &th);
-
-            jdat[j].vect.set(px, py, pz);
-            jdat[j].quat.set(qs, qx, qy, qz);
-            jdat[j].angl  = th;
-            jdat[j].joint = NiJointNum(jname);;
-            jdat[j].index = i;
+            if (frm==0) framesData[0].msec = 0;
+            else        framesData[frm].msec = framesData[frm-1].msec + msec;
+            framesData[frm].frmn = framesData[frm].msec;
         }
+        else if (_IS_JTEXT_JOINT_LINE(buf.buf) && frm>=0) {
+            if (jcnt<framesData[frm].jnum) {
+                _parse_jtext_joint_line((char*)buf.buf, &framesData[frm].jdat[jcnt], frm);
+                jcnt++;
+            }
+        }
+        // その他の行（コメント等）は読み飛ばす
+    }
+    BOOL rerr = ferror(fp) ? TRUE : FALSE;
+    free_Buffer(&buf);
+
+    if (rerr || frm<0) {
+        clear_data();
+        return FALSE;
+    }
+
+    // 2回目の走査で読み込めたフレームが少ない場合は，余った領域を解放してフレーム数を減らす
+    if ((unsigned int)(frm+1)<frames_num) {
+        DEBUG_WARN("CNiJTextTool::readFile(): WARNING: frame number decreased (%u -> %d).\n", frames_num, frm+1);
+        for (unsigned int i=(unsigned int)(frm+1); i<frames_num; i++) {
+            if (framesData[i].jdat!=NULL) {
+                ::free(framesData[i].jdat);
+                framesData[i].jdat = NULL;
+            }
+        }
+        frames_num = (unsigned int)(frm + 1);
     }
 
     //
     start_time = framesData[0].msec;
     stop_time  = framesData[frames_num-1].msec;
     exec_time  = stop_time - start_time;
-
-    free_Buffer(&buf);
 
     return TRUE;
 }
@@ -304,30 +355,23 @@ void  CNiJTextTool::setJntAngl(double* agl, NiSDK_Lib lib, BOOL mirror)
 
 
 
+//
+// 補間の時刻は start_time を基準とする．フレームが 1つの場合はそのフレームを返す．
+//
 NiJointData*  CNiJTextTool::getJointsData(int frmnum, int fps) 
 { 
-    if (frmnum<0) return NULL;
+    if (jointsData==NULL) return NULL;
 
-    if (fps<=0) fps = 30;
-    int msec = (int)(1000./fps*frmnum);
-    if (msec>exec_time) return NULL;
-
-    unsigned int f;
+    unsigned int f1, f2;
     double t = 0.0;
-
-    for (f=1; f<frames_num; f++) {
-        if (framesData[f].msec >= msec + start_time) {
-            t = (msec - framesData[f-1].msec)/(double)(framesData[f].msec - framesData[f-1].msec);
-            break;
-        }
-    }
-    if (f>=frames_num) return NULL;
+    if (!getInterpFrames(frmnum, fps, &f1, &f2, &t)) return NULL;
 
     //
     clearJointsData(joints_num);
 
-    NiJointData* jdat1 = framesData[f-1].jdat;
-    NiJointData* jdat2 = framesData[f].jdat;
+    NiJointData* jdat1 = framesData[f1].jdat;
+    NiJointData* jdat2 = framesData[f2].jdat;
+    if (jdat1==NULL || jdat2==NULL) return NULL;
 
     for (int j=0; j<joints_num; j++) {
         if (jdat1[j].joint>=0) {

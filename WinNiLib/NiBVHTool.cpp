@@ -63,6 +63,10 @@ BOOL  CNiBVHTool::readFile(FILE* fp)
 
     bvh_tool->readBVH(fp);
     if (bvh_tool->state!=0) return FALSE;
+    if (bvh_tool->joint_num<=0 || bvh_tool->frame_num<=0) {     // ジョイントまたはフレームが無い
+        clear_data();
+        return FALSE;
+    }
 
     //
     joints_num = bvh_tool->joint_num;
@@ -92,6 +96,15 @@ BOOL  CNiBVHTool::readFile(FILE* fp)
 
         posVect = bvh_tool->getPosData(i);
         rotQuat = bvh_tool->getQuaternion(i);
+        if (posVect==NULL || rotQuat==NULL) {
+            if (posVect!=NULL) free(posVect);
+            if (rotQuat!=NULL) free(rotQuat);
+            posVect = NULL;
+            rotQuat = NULL;
+            del_tList(&namelist);
+            clear_data();
+            return FALSE;
+        }
 
         NiJointData* jdata = framesData[i].jdat;
         for (int j=0; j<bvh_tool->joint_num; j++) {
@@ -156,30 +169,23 @@ int  CNiBVHTool::getPlayBackFPS(void)
 
 
 
+//
+// 補間の時刻は start_time を基準とする．フレームが 1つの場合はそのフレームを返す．
+//
 NiJointData*  CNiBVHTool::getJointsData(int frmnum, int fps) 
 { 
-    if (frmnum<0) return NULL;
-    
-    if (fps<=0) fps = 30;
-    int msec = (int)(1000./fps*frmnum);
-    if (msec>exec_time) return NULL;
+    if (jointsData==NULL) return NULL;
 
-    unsigned int f;
+    unsigned int f1, f2;
     double t = 0.0;
-
-    for (f=1; f<frames_num; f++) {
-        if (framesData[f].msec >= msec + start_time) {
-            t = (float)(msec - framesData[f-1].msec)/(float)(framesData[f].msec - framesData[f-1].msec);
-            break;
-        }
-    }
-    if (f>=frames_num) return NULL;
+    if (!getInterpFrames(frmnum, fps, &f1, &f2, &t)) return NULL;
 
     //
     clearJointsData(joints_num);
 
-    NiJointData* jdat1 = framesData[f-1].jdat;
-    NiJointData* jdat2 = framesData[f].jdat;
+    NiJointData* jdat1 = framesData[f1].jdat;
+    NiJointData* jdat2 = framesData[f2].jdat;
+    if (jdat1==NULL || jdat2==NULL) return NULL;
 
     for (int j=0; j<joints_num; j++) {
         jointsData[j].joint = jdat1[j].joint;

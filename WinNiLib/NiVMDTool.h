@@ -140,7 +140,7 @@ private:
 
 private:
     VMDFileHeader   readFileHeader(FILE* fp);
-    VMDJointData    readJointData (FILE* fp);
+    BOOL            readJointData (FILE* fp, VMDJointData* frame);
     VMDJointData*   readJointsData(FILE* fp, unsigned int& frmnum);
 
     NiFrameData*    convert2FrameData(VMDJointData* motion_data, unsigned int datnum, unsigned int& frmnum);
