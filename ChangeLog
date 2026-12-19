@@ -4,6 +4,56 @@
 rewrite doxygen.conf
 working now ..... v1.5.3
 
+next (v1.5.3 の次の版．バージョン番号は未定)
+    [互換性に影響する変更]
+    utf8_to_sjis() / sjis_to_utf8() の戻り値の vldsz は終端 NUL を含まなくなった (WinTools.cpp)
+    JBXWL_DEFAULT_SMSZIE を JBXWL_DEFAULT_SMSIZE に改名．旧名の互換マクロは設けない．
+        移行: ソース中の JBXWL_DEFAULT_SMSZIE を JBXWL_DEFAULT_SMSIZE に置換する (WinSMTool.h)
+    get_dir_files_rcsv_t() はリパースポイント（シンボリックリンク，ジャンクション）のディレクトリを辿らない．
+        リンク自体は一覧に含めるが，その中は再帰的に検索しない (WinTools.cpp)
+    CWinSharedMem::get() に負の戻り値を追加
+        -1 未初期化, -2 ロック失敗, -3 共有された長さの破損（長さを 0 に戻す）, -4 コピー失敗（データは保持）
+    copyFileWithCounter() に戻り値 -4（サイズが INT_MAX を超える），-5（コピー元とコピー先が同一のファイル，
+        または同一でないことを確認できない）を追加．どちらもコピー先は変更しない．既存の戻り値は変更なし (MFCio.cpp)
+    SaveToClipboard() は有効なメインウィンドウが無い場合はクリップボードを変更せずに何もしない (WinTools.cpp)
+    WaitPidTerm() は待機に失敗した場合 (WAIT_FAILED) FALSE を返す (MFCTool.cpp)
+    CLogWndDoc::writeLogFile() は書き込み/クローズの失敗時に -3 を返す (LogWndDoc.cpp)
+    CNiJTextTool::readFile() は長すぎるジョイント名を切り詰めず，その行を無効 (joint=-1) とする (NiJTextTool.cpp)
+    CNiVMDTool::readFile() はヘッダの件数がファイルの残りサイズを超える場合は完全なレコードまでを読み込み，
+        24時間分 (30fps) を超えるフレーム番号のファイルは拒否する (NiVMDTool.cpp)
+
+    [不具合の修正]
+    WinTools: mbs2ts の変換長，文字コード変換の戻り値検査と確保方法，file_size_t の 64bit 化，
+        末尾の区切り文字の判定 (DBCS 対応)，get_dir_files_t/rcsv_t の失敗時の後始末，
+        GetCurrentUserHomeFolder のトークンの解放，SaveToClipboard の所有者と失敗時の解放，WinSystem の検査
+    WinSMTool: CWinSharedMem の既定コンストラクタ，名前/容量の検査，セクション全体のマップ，
+        放棄されたミューテックスの扱い，put() の範囲検査（異常な長さや容量不足では書き込まない）
+    WinDLLTool: メモリ確保失敗・範囲外インデックスの検査
+    WinAudioStream: 停止処理（スレッドの終了待ち，バッファの回収），waveOut の Reset/Unprepare，
+        DMO のメディアタイプの解放，WAVEFORMATEX の cbSize の検査，資源の解放
+    MFCio: copyFileWithCounter の同一ファイル検出（ハードリンクを含む）と切り詰め前の確認，
+        copyFPWithCounter の部分書き込み・エラー・合計値の溢れの検査
+    ExClass: Doc/Frame/View 生成失敗時の NULL 検査と後始末 (delete pfrm を DestroyWindow に変更)，
+        ファイル/フォルダ選択ダイアログのバッファと戻り値の検査
+    MFCTool: RebootProgram の失敗検査，WaitPidTerm の待機時間変換とハンドルの解放
+    DxBaseClass: GetWindowDisplaySize の NULL/HRESULT/0除算の検査
+    vThumbNailDoc: サムネイル寸法の毎回の再計算，0除算・max==min の回避，列数を xTNailOrder に統一
+    DxSRenderView: 頂点バッファのサイズ溢れ・HRESULT・Lock の検査，キャンセル時のメッセージタイトル
+    RwGRDoc: 読み込み設定のキャンセル時にプログレスカウンタが残る問題
+    LogWndDoc/LogWndFrame: ログ保存を有効長で書き込む，ロック再試行の整理，lprintString をロック付きに，
+        ログのコピーの確保/ロック失敗と CloseClipboard 漏れ，ExecLogWnd の NULL 検査
+    ProgressBarDLG/ProgressTextDLG: Create 失敗・二重生成，Stop 後のコントロールポインタの無効化，
+        MakeChildCounter で既存の子カウンタを処分，削除時のグローバルカウンタの無効ポインタ防止
+    NiJTextTool/NiVMDTool/NiBVHTool/NiFileTool: EOF での無限ループ，VMD レコードの読み込み（32bit float），
+        1フレームのみのデータ，補間時刻の基準 (start_time)，同時刻フレームの 0除算，範囲検査
+    KinectDevice/KinectFaceTracker: get_depth の Y座標マップ，NuiShutdown の順序，LockRect の検査，
+        scale の補正位置（Kinect SDK 依存部はビルド未検証）
+
+    [プロジェクト]
+    JunkBox_Win_Lib_2022.vcxproj: Debug|Win32 を Unicode に統一，_DEBUG,_UNICODE の区切りを修正，
+        AdditionalIncludeDirectories 内に入れ子になっていた <IncludePath> タグを除去 (DXSDK の Include を維持)
+    README.md: 誤字 (Comminity -> Community)
+
 v1.5.3
     最大化ボタン禁止 を取りやめ (ExFrame.cpp)
     jbxwl::mbs2ts(char* str) 文字数制限を撤廃
