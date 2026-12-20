@@ -1,0 +1,10 @@
+<Solution>
+  <Configurations>
+    <BuildType Name="Debug" />
+    <BuildType Name="Release" />
+    <BuildType Name="Template" />
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="JunkBox_Win_Lib_2026.vcxproj" Id="35e5e2c5-fb4b-4c6c-9dab-87cac73630c4" />
+</Solution>
