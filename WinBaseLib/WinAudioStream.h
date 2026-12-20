@@ -30,6 +30,7 @@ namespace jbxwl {
 
 
 struct WinAudioCaptureContext;        // キャプチャスレッドと読み出し側が共有する資源（WinAudioStream.cpp で定義）
+struct WinAudioReadCounter;           // セッションごとの読み出しバイト数（WinAudioStream.cpp で定義）
 
 
 /**
@@ -39,11 +40,16 @@ class CWinAudioStream
 
 キャプチャスレッドと読み出し (Read) が使う資源（バッファ，イベント，メディアオブジェクトの参照）は
 参照カウント付きのキャプチャコンテキストにまとめ，このオブジェクトとキャプチャスレッドがそれぞれ参照を持つ．
-キャプチャスレッドはこのオブジェクト自体には触れない．
-stopCapture() はスレッドの終了を最大 10秒待つ．終了を確認できない場合は停止要求中としてスレッドとコンテキストを保持し，
-終了を確認できるまで startCapture() を拒否する（同じメディアオブジェクトを新旧のスレッドが同時に使わない）．
-破棄時に終了を確認できない場合は，このオブジェクト側の参照だけを手放し，コンテキストはスレッドが終了時に解放する．
-したがって，スレッドの終了を確認できないまま破棄しても，スレッドが解放済みの資源を参照することはない．
+キャプチャスレッドはこのオブジェクト自体には触れない．キャプチャスレッドの CWinThread は自動削除とし，
+このオブジェクトは終了の確認用に複製したスレッドハンドルだけを持つ．
+
+startCapture() と stopCapture() は直列化される．stopCapture() はスレッドの終了を最大 10秒待つ
+（10秒はスレッドの終了を待つ時間の上限であり，直列化のための待ちを含めた関数全体の上限ではない）．
+終了を確認できない場合は停止要求中としてスレッドとコンテキストを保持し，終了を確認できるまで startCapture() を拒否する
+（同じメディアオブジェクトを新旧のスレッドが同時に使わない）．
+破棄時に終了を確認できない場合は，このオブジェクト側の参照とハンドルだけを手放す（スレッドを強制終了はしない）．
+スレッドが後で終了すれば，コンテキストはスレッドが，CWinThread は MFC が解放する．
+スレッドが永久に終了しない場合（DMO が戻らない場合）は，それらの資源は解放されない．
 
 破棄と，他のスレッドからの Read()/Write() などの呼び出しを同時に行ってはならない（呼び出し側で同期すること）．
 */
@@ -114,7 +120,7 @@ public:
     STDMETHODIMP Clone(IStream**)      { return E_NOTIMPL;}
 
 private:
-    CRITICAL_SECTION    m_lock;         // m_ctx，m_captureThread，m_state，m_streamData，m_inputActive の受け渡しを保護する
+    CRITICAL_SECTION    m_lock;         // m_ctx，m_hCaptureThread，m_state，m_lastCounter，m_streamData，m_inputActive の受け渡しを保護する
     CRITICAL_SECTION    m_ctrl;         // startCapture()/stopCapture() を直列化する（スレッドの終了待ちの間も保持する）
 
     UINT                m_cRef;         // Number of references
@@ -122,8 +128,8 @@ private:
 
 private:    // Input
     WinAudioCaptureContext* m_ctx;      // キャプチャ中（または停止後スレッド終了待ち）のコンテキスト
-    CWinThread*         m_captureThread;    // スレッドの終了を確認するまで保持する
-    ULONG               m_readBufferCount;  // 最後に終了したセッションの読み出しバイト数
+    HANDLE              m_hCaptureThread;   // キャプチャスレッドの終了確認用（複製したハンドル．CWinThread は自動削除）
+    WinAudioReadCounter* m_lastCounter; // 最後に終了したセッションの読み出しバイト数（停止後の Seek() 用）
     int                 m_state;        // IDLE / RUNNING / STOPPING（停止要求後，スレッドの終了未確認）
     LONG                m_inputActive;  // 実行中の input() の数
 

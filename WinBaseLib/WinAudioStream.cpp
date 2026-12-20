@@ -100,12 +100,58 @@ static const UINT   _MaxReadBuffers  = 20;          // キャプチャ用バッ�
 static const DWORD  _StopWaitMsec    = 10000;       // stopCapture() がスレッドの終了を待つ時間 (ms)
 
 
+// セッションごとの読み出しバイト数．コンテキストと CWinAudioStream（停止後の Seek() 用）が参照する．
+// 64bit の値を Interlocked 操作で扱う（Win32 でも InterlockedCompareExchange64 により原子的）．
+struct jbxwl::WinAudioReadCounter
+{
+    volatile LONG       ref;
+    volatile LONGLONG   count;
+};
+
+
+static WinAudioReadCounter*  _cnt_create(void)
+{
+    WinAudioReadCounter* cnt = new (std::nothrow) WinAudioReadCounter;
+    if (cnt==NULL) return NULL;
+    cnt->ref   = 1;
+    cnt->count = 0;
+    return cnt;
+}
+
+
+static void  _cnt_addref(WinAudioReadCounter* cnt)
+{
+    if (cnt!=NULL) InterlockedIncrement(&cnt->ref);
+}
+
+
+static void  _cnt_release(WinAudioReadCounter* cnt)
+{
+    if (cnt!=NULL && InterlockedDecrement(&cnt->ref)==0) delete cnt;
+}
+
+
+static void  _cnt_add(WinAudioReadCounter* cnt, LONGLONG n)
+{
+    if (cnt!=NULL && n>0) InterlockedExchangeAdd64(&cnt->count, n);
+}
+
+
+static LONGLONG  _cnt_get(WinAudioReadCounter* cnt)
+{
+    if (cnt==NULL) return 0;
+    return InterlockedCompareExchange64(&cnt->count, 0, 0);
+}
+
+
+
 struct jbxwl::WinAudioCaptureContext
 {
     volatile LONG       ref;
     CRITICAL_SECTION    lock;           // 以下のバッファ類を保護する
     HANDLE              hStop;          // 手動リセット．停止中（またはスレッドの異常終了後）はシグナル状態
     HANDLE              hDataReady;     // 自動リセット
+    HANDLE              hStartGate;     // 手動リセット．startCapture() の準備（ハンドルの複製）が終わるまでスレッドを待たせる
     IMediaObject*       media;          // AddRef 済み
     ULONG               bufferSize;
 
@@ -114,7 +160,7 @@ struct jbxwl::WinAudioCaptureContext
     CWinMediaBuffer*    writeBuffer;    // スレッドが書き込み中のバッファ
     CWinMediaBuffer*    readBuffer;     // 読み出し中のバッファ
     ULONG               readIndex;
-    volatile LONG       readCount;      // このセッションで Read() が読み出したバイト数（Seek() 用）
+    WinAudioReadCounter* counter;       // このセッションで Read() が読み出したバイト数（Seek() 用）．参照を持つ
 };
 
 
@@ -129,7 +175,9 @@ static void  _ctx_free(WinAudioCaptureContext* ctx)
 
     if (ctx->hStop!=NULL)      CloseHandle(ctx->hStop);
     if (ctx->hDataReady!=NULL) CloseHandle(ctx->hDataReady);
+    if (ctx->hStartGate!=NULL) CloseHandle(ctx->hStartGate);
     if (ctx->media!=NULL)      ctx->media->Release();
+    _cnt_release(ctx->counter);
 
     DeleteCriticalSection(&ctx->lock);
     delete ctx;
@@ -161,19 +209,22 @@ static WinAudioCaptureContext*  _ctx_create(IMediaObject* media, ULONG bufsz)
     ctx->ref         = 1;
     ctx->hStop       = NULL;
     ctx->hDataReady  = NULL;
+    ctx->hStartGate  = NULL;
     ctx->media       = media;
     ctx->bufferSize  = bufsz;
     ctx->writeBuffer = NULL;
     ctx->readBuffer  = NULL;
     ctx->readIndex   = 0;
-    ctx->readCount   = 0;
+    ctx->counter     = NULL;
     InitializeCriticalSection(&ctx->lock);
     media->AddRef();
 
     BOOL ok = TRUE;
     ctx->hStop      = CreateEvent(NULL, TRUE,  FALSE, NULL);
     ctx->hDataReady = CreateEvent(NULL, FALSE, FALSE, NULL);
-    if (ctx->hStop==NULL || ctx->hDataReady==NULL) ok = FALSE;
+    ctx->hStartGate = CreateEvent(NULL, TRUE,  FALSE, NULL);
+    ctx->counter    = _cnt_create();
+    if (ctx->hStop==NULL || ctx->hDataReady==NULL || ctx->hStartGate==NULL || ctx->counter==NULL) ok = FALSE;
 
     for (UINT i=0; ok && i<_MaxReadBuffers; i++) {
         CWinMediaBuffer* pMediaBuf = new (std::nothrow) CWinMediaBuffer(bufsz);
@@ -326,12 +377,17 @@ static BOOL  _ctx_read_one_buffer(WinAudioCaptureContext* ctx, BYTE** ppbData, U
 
 /*
 キャプチャスレッド．引数はキャプチャコンテキスト（スレッド用の参照を 1つ持った状態で渡す）．
+開始ゲートが開くまで待つ（startCapture() がスレッドハンドルを複製するまで終了しないため．CWinThread は自動削除）．
+ゲートが開いた時点で停止要求があれば（起動の中止），キャプチャせずに終了する．
 終了時に停止状態にして Read() の待機を解放し，書き込み中のバッファを戻してから参照を手放す．
 */
 static UINT  _capture_thread(LPVOID pParam)
 {
     WinAudioCaptureContext* ctx = (WinAudioCaptureContext*)pParam;
     if (ctx==NULL) return FALSE;
+
+    // 開始ゲート．startCapture() は必ずゲートを開く（起動を中止する場合も停止要求を出してから開く）
+    while (WaitForSingleObject(ctx->hStartGate, INFINITE)!=WAIT_OBJECT_0) ::Sleep(10);
 
     HANDLE  mmHandle = NULL;
     DWORD   mmTaskIndex = 0;
@@ -414,8 +470,8 @@ CWinAudioStream::CWinAudioStream(IMediaObject* pObj)
     m_pMediaObj         = pObj;
 
     m_ctx               = NULL;
-    m_captureThread     = NULL;
-    m_readBufferCount   = 0;
+    m_hCaptureThread    = NULL;
+    m_lastCounter       = NULL;
     m_state             = _AS_STATE_IDLE;
     m_inputActive       = 0;
 
@@ -439,9 +495,10 @@ CWinAudioStream::~CWinAudioStream()
 
 出力を閉じ，キャプチャを停止してから資源を解放する．
 キャプチャスレッドの終了を（最大 _StopWaitMsec ミリ秒待っても）確認できなかった場合は，このオブジェクト側の
-コンテキストの参照だけを手放す．スレッドが使う資源はコンテキストにあり，スレッドが終了時に解放するので，
-ここで解放するこのオブジェクトの資源をスレッドが参照することはない．
-ただしその場合の CWinThread（とスレッドハンドル）は，スレッドが MFC の終了処理で参照するため削除できず，リークする（回収不能）．
+コンテキストの参照と，終了確認用に複製したスレッドハンドルだけを手放す（ハンドルを閉じてもスレッドは終了しない）．
+スレッドが使う資源はコンテキストにあり，スレッドが後で終了すればスレッドがコンテキストを，MFC が CWinThread
+（自動削除）を解放する．ここで解放するこのオブジェクトの資源をスレッドが参照することはない．
+DMO が永久に戻らずスレッドが終了しない場合は，コンテキストと CWinThread は解放されない（強制終了はしない）．
 出力バッファは closeOutput() が安全に解放できなかった場合は解放しない（リークを許容する）．
 */
 CWinAudioStream::~CWinAudioStream()
@@ -452,13 +509,17 @@ CWinAudioStream::~CWinAudioStream()
     if (!stopCaptureThread()) {
         EnterCriticalSection(&m_lock);
         WinAudioCaptureContext* ctx = m_ctx;
+        HANDLE hThread = m_hCaptureThread;
         m_ctx = NULL;
-        m_captureThread = NULL;                         // スレッドが参照するので delete しない（リーク）
+        m_hCaptureThread = NULL;
         m_state = _AS_STATE_IDLE;
         LeaveCriticalSection(&m_lock);
+        if (hThread!=NULL) CloseHandle(hThread);        // 確認用の複製ハンドル．スレッドは終了させない
         _ctx_release(ctx);                              // スレッドの参照が残るので，ここでは解放されない
-        DEBUG_ERROR("CWinAudioStream::~CWinAudioStream(): ERROR: capture thread is still running. its context is released by the thread, CWinThread is leaked.\n");
+        DEBUG_ERROR("CWinAudioStream::~CWinAudioStream(): ERROR: capture thread is still running. its context is released by the thread when it exits.\n");
     }
+    _cnt_release(m_lastCounter);
+    m_lastCounter = NULL;
 
     free_Buffer(&m_streamData);
 
@@ -504,15 +565,17 @@ BOOL  CWinAudioStream::IsCapturing(void)
 BOOL  CWinAudioStream::reapThread(DWORD wait)
 
 m_ctrl を取得した状態で呼び出す．キャプチャスレッドの終了を最大 wait ミリ秒待ち，終了していれば
-CWinThread を削除し，このオブジェクト側のコンテキストの参照を手放して IDLE にする．
+確認用のスレッドハンドルを閉じ（CWinThread は自動削除済み），このオブジェクト側のコンテキストの参照を手放して IDLE にする．
+読み出し中のバッファには触れない（Read() の実行中ならその参照が残り，読み出しを終えてから解放される）．
+終了したセッションの読み出しバイト数は m_lastCounter で参照を続ける（遅れて終わった Read() の分も反映される）．
 
 @retval TRUE   スレッドが終了していた（またはスレッドが無い）．IDLE になった．
 @retval FALSE  スレッドがまだ終了していない（または待機に失敗した）．状態とコンテキストは保持する．
 */
 BOOL  CWinAudioStream::reapThread(DWORD wait)
 {
-    if (m_captureThread!=NULL) {
-        DWORD ret = WaitForSingleObject(m_captureThread->m_hThread, wait);
+    if (m_hCaptureThread!=NULL) {
+        DWORD ret = WaitForSingleObject(m_hCaptureThread, wait);
         if (ret!=WAIT_OBJECT_0) {
             if (ret==WAIT_FAILED) DEBUG_ERROR("CWinAudioStream::reapThread(): ERROR: failed to wait for capture thread!!\n");
             return FALSE;
@@ -521,26 +584,21 @@ BOOL  CWinAudioStream::reapThread(DWORD wait)
 
     EnterCriticalSection(&m_lock);
     WinAudioCaptureContext* ctx = m_ctx;
-    CWinThread* thread = m_captureThread;
+    HANDLE hThread = m_hCaptureThread;
+    WinAudioReadCounter* old = m_lastCounter;
     m_ctx = NULL;
-    m_captureThread = NULL;
+    m_hCaptureThread = NULL;
     m_state = _AS_STATE_IDLE;
-    if (ctx!=NULL) m_readBufferCount = (ULONG)ctx->readCount;   // 終了したセッションの読み出しバイト数
+    m_lastCounter = NULL;
+    if (ctx!=NULL) {
+        _cnt_addref(ctx->counter);
+        m_lastCounter = ctx->counter;                   // 終了したセッションの読み出しバイト数
+    }
     LeaveCriticalSection(&m_lock);
 
-    if (thread!=NULL) delete thread;                    // m_hThread は CWinThread のデストラクタがクローズする
-
-    if (ctx!=NULL) {
-        // 読み出し中のバッファを戻す（Read() の実行中ならその参照が残り，Read() の終了時に解放される）
-        EnterCriticalSection(&ctx->lock);
-        if (ctx->readBuffer!=NULL) {
-            _ctx_back_to_stack(ctx, ctx->readBuffer);
-            ctx->readBuffer = NULL;
-        }
-        ctx->readIndex = 0;
-        LeaveCriticalSection(&ctx->lock);
-        _ctx_release(ctx);
-    }
+    if (hThread!=NULL) CloseHandle(hThread);
+    _cnt_release(old);
+    _ctx_release(ctx);
     return TRUE;
 }
 
@@ -552,9 +610,14 @@ BOOL  CWinAudioStream::startCapture(WAVEFORMATEX* fmt)
 キャプチャを開始する．fmt が NULL の場合はメディアオブジェクトの現在の出力形式を使用する．
 キャプチャにはメディアオブジェクトが必要なので，fmt を指定してもメディアオブジェクトが NULL なら失敗する．
 
-前のキャプチャスレッドの終了を確認できていない場合（キャプチャ中，または停止後にスレッドがまだ終了していない場合）は
-開始を拒否する．前のスレッドが終了していれば，ここで回収してから開始する．したがって，同じメディアオブジェクトに対して
-新旧のスレッドが同時に ProcessOutput() を呼ぶことはない．
+startCapture() と stopCapture() は直列化される．別のスレッドで stopCapture() が実行中（スレッドの終了待ちを含む）なら，
+その処理が終わるまで待ってから判定する（即座に失敗はしない）．
+前のキャプチャスレッドの実際の終了を確認できない場合（キャプチャ中，または停止後にスレッドがまだ終了していない場合）は
+開始を拒否する（FALSE）．前のスレッドが終了していれば，ここで回収してから開始する．したがって，同じメディアオブジェクトに
+対して新旧のスレッドが同時に ProcessOutput() を呼ぶことはない．
+
+スレッドは開始ゲートで待つ状態で作成し，終了確認用にスレッドハンドルを複製してからゲートを開く（CWinThread は自動削除）．
+ハンドルの複製に失敗した場合は，停止要求を出してからゲートを開き，スレッドを自分で終了させて資源を回収する（強制終了はしない）．
 input() の実行中に読み出し用バッファの大きさを変える必要がある場合も開始を拒否する．
 
 @retval FALSE  メディアオブジェクトが無い，前のスレッドが終了していない，形式が不正，資源の確保やスレッドの起動に失敗した．
@@ -614,35 +677,42 @@ BOOL  CWinAudioStream::startCapture(WAVEFORMATEX* fmt)
         return FALSE;
     }
 
-    // スレッドの作成（スレッド用の参照を渡す）．起動は状態を設定してから行う
+    // スレッドの作成（スレッド用の参照を渡す）．スレッドは開始ゲートが開くまで待つので，ここではまだ終了しない
     _ctx_addref(ctx);
-    CWinThread* thread = AfxBeginThread(_capture_thread, (LPVOID)ctx, THREAD_PRIORITY_NORMAL, 0, CREATE_SUSPENDED);
+    CWinThread* thread = AfxBeginThread(_capture_thread, (LPVOID)ctx, THREAD_PRIORITY_NORMAL);
     if (thread==NULL) {
         _ctx_release(ctx);                              // スレッド用
         _ctx_release(ctx);                              // このオブジェクト用
         LeaveCriticalSection(&m_ctrl);
         return FALSE;
     }
-    thread->m_bAutoDelete = FALSE;                      // 終了後も CWinThread を保持し，終了を確認してから delete する
 
-    EnterCriticalSection(&m_lock);
-    m_ctx             = ctx;
-    m_captureThread   = thread;
-    m_state           = _AS_STATE_RUNNING;
-    m_readBufferCount = 0;
-    LeaveCriticalSection(&m_lock);
-
-    if (thread->ResumeThread()==(DWORD)-1) {
-        // 起動できなかったスレッドは終了させられない（強制終了はしない）．停止要求中のまま保持し，再開始は拒否される
-        DEBUG_ERROR("CWinAudioStream::startCapture(): ERROR: failed to resume capture thread!!\n");
+    // 終了確認用のハンドルを複製する（CWinThread は自動削除なので，ゲートを開いた後は thread に触れない）
+    HANDLE hThread = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), thread->m_hThread, GetCurrentProcess(), &hThread, SYNCHRONIZE, FALSE, 0)) {
+        // 起動の中止．スレッドはゲートで待っているので，自動削除を止めてから停止要求とゲートを出し，終了を待つ
+        DEBUG_ERROR("CWinAudioStream::startCapture(): ERROR: failed to duplicate thread handle!!\n");
+        thread->m_bAutoDelete = FALSE;
         SetEvent(ctx->hStop);
-        SetEvent(ctx->hDataReady);
-        EnterCriticalSection(&m_lock);
-        m_state = _AS_STATE_STOPPING;
-        LeaveCriticalSection(&m_lock);
+        SetEvent(ctx->hStartGate);
+        if (WaitForSingleObject(thread->m_hThread, _StopWaitMsec)==WAIT_OBJECT_0) {
+            delete thread;                              // スレッドはコンテキストの参照を手放して終了している
+        }
+        else {
+            DEBUG_ERROR("CWinAudioStream::startCapture(): ERROR: aborted capture thread did not exit. CWinThread is not freed.\n");
+        }
+        _ctx_release(ctx);                              // このオブジェクト用
         LeaveCriticalSection(&m_ctrl);
         return FALSE;
     }
+
+    EnterCriticalSection(&m_lock);
+    m_ctx            = ctx;
+    m_hCaptureThread = hThread;
+    m_state          = _AS_STATE_RUNNING;
+    LeaveCriticalSection(&m_lock);
+
+    SetEvent(ctx->hStartGate);                          // 以後 thread には触れない
 
     LeaveCriticalSection(&m_ctrl);
     ::Sleep(10);
@@ -670,11 +740,13 @@ BOOL  CWinAudioStream::stopCaptureThread(void)
 キャプチャを停止する．停止を通知し，スレッドの終了を最大 _StopWaitMsec ミリ秒待つ．
 読み出し中の Read() は停止イベントにより待機から解放される．
 
-スレッドの終了を確認できた場合は CWinThread を削除し，このオブジェクト側のコンテキストの参照を手放す
+スレッドの終了を確認できた場合は確認用のハンドルを閉じ，このオブジェクト側のコンテキストの参照を手放す
 （Read() の実行中ならその終了時に，そうでなければここでコンテキストが解放される）．
 確認できなかった場合（タイムアウトや待機の失敗）は，停止要求中 (STOPPING) としてスレッドとコンテキストを保持する．
 この間 startCapture() は拒否される．次の stopCapture() または startCapture() でスレッドの終了を確認できれば回収する．
 停止していない場合や二重に呼ばれた場合は何もしない（停止要求中なら再度終了を待つ）．
+_StopWaitMsec (10秒) はスレッドの終了を待つ時間の上限であり，m_ctrl の取得待ち（並行する startCapture()/stopCapture() の
+終了待ち）は含まない．したがって関数全体の実行時間の厳密な上限ではない．
 
 @retval TRUE   スレッドの終了を確認した，またはキャプチャしていなかった．
 @retval FALSE  スレッドの終了を確認できなかった．
@@ -900,7 +972,7 @@ STDMETHODIMP  CWinAudioStream::Read(void* pData, ULONG cbBuffer, ULONG *pcbRead)
         }
     }
     ULONG bytesRead = cbBuffer - bytesPendingToRead;    // 読み込んだデータ長
-    InterlockedExchangeAdd(&ctx->readCount, (LONG)bytesRead);    // このセッションの読み出しバイト数（新旧のセッションを混ぜない）
+    _cnt_add(ctx->counter, (LONGLONG)bytesRead);       // このセッションの読み出しバイト数（新旧のセッションを混ぜない）
     _ctx_release(ctx);
 
     *pcbRead = bytesRead;
@@ -913,11 +985,11 @@ STDMETHODIMP  CWinAudioStream::Read(void* pData, ULONG cbBuffer, ULONG *pcbRead)
 STDMETHODIMP  CWinAudioStream::Seek(LARGE_INTEGER dlibMove, DWORD dwOrigin, ULARGE_INTEGER *plibNewPosition )
 {
     // 現在のセッションの読み出しバイト数（キャプチャしていない場合は最後に終了したセッションの値）を基準にする
-    WinAudioCaptureContext* ctx = acquireContext();
-    ULONG count = (ctx!=NULL) ? (ULONG)ctx->readCount : m_readBufferCount;
-    _ctx_release(ctx);
+    EnterCriticalSection(&m_lock);
+    LONGLONG count = _cnt_get((m_ctx!=NULL) ? m_ctx->counter : m_lastCounter);
+    LeaveCriticalSection(&m_lock);
 
-    if (plibNewPosition!=NULL) plibNewPosition->QuadPart = count + dlibMove.QuadPart;
+    if (plibNewPosition!=NULL) plibNewPosition->QuadPart = (ULONGLONG)count + dlibMove.QuadPart;
 
     return S_OK;
 }
