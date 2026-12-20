@@ -1,6 +1,8 @@
 # JunkBox_Win_Lib
 C++ Static Library for MS Windows
 
+* Version: **v1.6.0** (see ChangeLog)
+
 ## DownLoad
 ```
 git clone https://github.com/JunkBox-Library/JunkBox_Win_Lib.git

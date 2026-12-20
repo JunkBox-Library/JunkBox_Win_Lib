@@ -2,9 +2,9 @@
 #
 
 rewrite doxygen.conf
-working now ..... v1.5.3
+working now ..... v1.6.0
 
-next (v1.5.3 の次の版．バージョン番号は未定)
+v1.6.0
     [依存ライブラリ]
     JunkBox_Lib++ v1.11.3 (commit 4e57c0f) 以降が必要．
         CBVHTool::getPosData()/getQuaternion() は new[] で確保した配列を返し，こちらは delete[] で解放する．
